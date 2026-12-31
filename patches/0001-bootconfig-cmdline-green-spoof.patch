@@ -337,10 +337,10 @@ index fe37813..da4da25 100644
 +}
 +#endif
 diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
-index f01c074..83e42da 100644
+index f01c074..d387863 100644
 --- a/security/selinux/selinuxfs.c
 +++ b/security/selinux/selinuxfs.c
-@@ -2180,3 +2180,16 @@ static int __init init_sel_fs(void)
+@@ -2180,3 +2180,21 @@ static int __init init_sel_fs(void)
  }
  
  __initcall(init_sel_fs);
@@ -348,6 +348,11 @@ index f01c074..83e42da 100644
 +bool lsm_selinux_ready(void)
 +{
 +	return selinux_initialized();
++}
++
++unsigned long lsm_selinux_policy_cookie(void)
++{
++	return (unsigned long)rcu_access_pointer(selinux_state.policy);
 +}
 +
 +void lsm_selinux_cred_sids(const struct cred *cred, u32 *sid, u32 *osid)

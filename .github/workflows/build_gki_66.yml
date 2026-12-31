@@ -113,7 +113,7 @@ jobs:
           chmod +x "$GITHUB_WORKSPACE/aosp_kernel/build/kernel/kleaf/workspace_status.sh"
           cat "$GITHUB_WORKSPACE/aosp_kernel/build/kernel/kleaf/workspace_status.sh"
 
-      - name: Build GKI 6.6.118 kernel_aarch64_dist via Google Kleaf (--lto=none --config=stamp)
+      - name: Build GKI 6.6.118 kernel_aarch64_dist via Google Kleaf (--lto=default --config=stamp)
         if: ${{ inputs.dry_run_verify_only != 'true' }}
         run: |
           cd "$GITHUB_WORKSPACE/aosp_kernel"
@@ -121,7 +121,7 @@ jobs:
           mkdir -p "$OUT_DIST"
           tools/bazel run \
             --config=stamp \
-            --lto=none \
+            --lto=default \
             //common:kernel_aarch64_dist -- \
             --destdir="$OUT_DIST"
           ls -lh "$OUT_DIST"
@@ -140,7 +140,7 @@ jobs:
           sha256sum "$OUT_DIST/Image" > "$OUT_DIST/Image.sha256"
 
       - name: Upload built Image and verification artifacts
-        if: ${{ always() && inputs.dry_run_verify_only != 'true' }}
+        if: ${{ success() && inputs.dry_run_verify_only != 'true' }}
         uses: actions/upload-artifact@v4
         with:
           name: warsaw-gki-6.6.118-ab16143355

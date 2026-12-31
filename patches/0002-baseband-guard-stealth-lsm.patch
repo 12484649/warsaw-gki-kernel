@@ -85,10 +85,10 @@ index 0000000..9937259
 +obj-$(CONFIG_BBG) += bbg.o
 diff --git a/security/baseband-guard/baseband_guard.c b/security/baseband-guard/baseband_guard.c
 new file mode 100644
-index 0000000..90ef109
+index 0000000..d4d2281
 --- /dev/null
 +++ b/security/baseband-guard/baseband_guard.c
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,153 @@
 +// SPDX-License-Identifier: GPL-2.0
 +#include <linux/module.h>
 +#include <linux/init.h>
@@ -103,75 +103,18 @@ index 0000000..90ef109
 +#include <linux/errno.h>
 +#include <linux/cred.h>
 +#include <linux/dcache.h>
-+#include <linux/hashtable.h>
-+#include <linux/rcupdate.h>
-+#include <linux/spinlock.h>
 +#include <uapi/linux/fs.h>
 +#include <uapi/linux/blkpg.h>
 +
 +#include "baseband_guard.h"
 +#include "tracing.h"
 +
-+struct device_hash_node {
-+	dev_t dev;
-+	struct hlist_node h;
-+};
-+
-+static DEFINE_HASHTABLE(allowed_devs, 7);
-+static DEFINE_SPINLOCK(allowed_devs_lock);
-+
-+static bool allow_has(dev_t dev)
-+{
-+	struct device_hash_node *p;
-+	bool found = false;
-+
-+	rcu_read_lock();
-+	hash_for_each_possible_rcu(allowed_devs, p, h, (u64)dev) {
-+		if (p->dev == dev) {
-+			found = true;
-+			break;
-+		}
-+	}
-+	rcu_read_unlock();
-+	return found;
-+}
-+
-+static void allow_add(dev_t dev)
-+{
-+	struct device_hash_node *p, *n;
-+	unsigned long flags;
-+
-+	if (!dev || allow_has(dev))
-+		return;
-+
-+	n = kmalloc(sizeof(*n), GFP_ATOMIC);
-+	if (!n)
-+		return;
-+	n->dev = dev;
-+
-+	spin_lock_irqsave(&allowed_devs_lock, flags);
-+	hash_for_each_possible(allowed_devs, p, h, (u64)dev) {
-+		if (p->dev == dev) {
-+			spin_unlock_irqrestore(&allowed_devs_lock, flags);
-+			kfree(n);
-+			return;
-+		}
-+	}
-+	hash_add_rcu(allowed_devs, &n->h, (u64)dev);
-+	spin_unlock_irqrestore(&allowed_devs_lock, flags);
-+	bb_pr("allow-cache dev %u:%u\n", MAJOR(dev), MINOR(dev));
-+}
-+
-+static bool reverse_allow_match_and_cache(dev_t cur)
++static bool bbg_dev_is_allowed(dev_t cur)
 +{
 +	if (!cur)
 +		return false;
-+	if (bbg_is_named_device(cur, "zram") ||
-+	    is_allowed_partition_dev_resolve(cur)) {
-+		allow_add(cur);
-+		return true;
-+	}
-+	return false;
++	return bbg_is_named_device(cur, "zram") ||
++	       is_allowed_partition_dev_resolve(cur);
 +}
 +
 +static int deny(const char *why, struct inode *inode, unsigned int cmd_opt)
@@ -201,8 +144,7 @@ index 0000000..90ef109
 +	if (likely(!S_ISBLK(inode->i_mode)))
 +		return 0;
 +
-+	if (allow_has(inode->i_rdev) ||
-+	    reverse_allow_match_and_cache(inode->i_rdev))
++	if (bbg_dev_is_allowed(inode->i_rdev))
 +		return 0;
 +
 +	return deny("write", inode, 0);
@@ -219,8 +161,7 @@ index 0000000..90ef109
 +	if (likely(!inode || !S_ISBLK(inode->i_mode)))
 +		return 0;
 +
-+	if (allow_has(inode->i_rdev) ||
-+	    reverse_allow_match_and_cache(inode->i_rdev))
++	if (bbg_dev_is_allowed(inode->i_rdev))
 +		return 0;
 +
 +	return deny("setattr", inode, 0);
@@ -267,8 +208,7 @@ index 0000000..90ef109
 +	if (likely(current_process_trusted()))
 +		return 0;
 +
-+	if (allow_has(inode->i_rdev) ||
-+	    reverse_allow_match_and_cache(inode->i_rdev))
++	if (bbg_dev_is_allowed(inode->i_rdev))
 +		return 0;
 +
 +	return deny("ioctl", inode, cmd);
@@ -490,10 +430,10 @@ index 0000000..f23f400
 +}
 diff --git a/security/baseband-guard/tracing.c b/security/baseband-guard/tracing.c
 new file mode 100644
-index 0000000..cc40c4d
+index 0000000..8b14457
 --- /dev/null
 +++ b/security/baseband-guard/tracing.c
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,106 @@
 +// SPDX-License-Identifier: GPL-2.0
 +#include <linux/security.h>
 +#include <linux/errno.h>
@@ -507,6 +447,7 @@ index 0000000..cc40c4d
 +#define BBG_SECSID_INVALID	0xffffffffU
 +
 +extern bool lsm_selinux_ready(void);
++extern unsigned long lsm_selinux_policy_cookie(void);
 +extern void lsm_selinux_cred_sids(const struct cred *cred, u32 *sid, u32 *osid);
 +
 +struct lsm_blob_sizes bbg_blob_sizes __ro_after_init = {
@@ -549,7 +490,8 @@ index 0000000..cc40c4d
 +	static u32 su_sid = BBG_SECSID_INVALID;
 +	static u32 magisk_sid = BBG_SECSID_INVALID;
 +	static u32 ksu_sid = BBG_SECSID_INVALID;
-+	static bool sids_resolved;
++	static unsigned long cached_policy_cookie;
++	unsigned long cur_cookie;
 +	u32 old_sid = 0, old_osid = 0, new_sid = 0, new_osid = 0;
 +	u32 cur_su, cur_magisk, cur_ksu;
 +	const struct bbg_cred_security_struct *old_bbg_tsec;
@@ -565,14 +507,16 @@ index 0000000..cc40c4d
 +	if (unlikely(!lsm_selinux_ready()))
 +		return 0;
 +
-+	if (unlikely(!smp_load_acquire(&sids_resolved))) {
++	cur_cookie = lsm_selinux_policy_cookie();
++	if (unlikely(cur_cookie &&
++		     smp_load_acquire(&cached_policy_cookie) != cur_cookie)) {
 +		WRITE_ONCE(su_sid, resolve_secctx_sid("u:r:su:s0",
 +						      sizeof("u:r:su:s0") - 1));
 +		WRITE_ONCE(magisk_sid, resolve_secctx_sid("u:r:magisk:s0",
 +							  sizeof("u:r:magisk:s0") - 1));
 +		WRITE_ONCE(ksu_sid, resolve_secctx_sid("u:r:ksu:s0",
 +						       sizeof("u:r:ksu:s0") - 1));
-+		smp_store_release(&sids_resolved, true);
++		smp_store_release(&cached_policy_cookie, cur_cookie);
 +	}
 +
 +	cur_su = READ_ONCE(su_sid);

@@ -22,9 +22,10 @@ def align_up(val: int, align: int) -> int:
 
 def build_v4_boot_img(image_path: Path, out_path: Path, os_version: int = 0) -> int:
     kernel = image_path.read_bytes()
-    if len(kernel) < 0x40 or kernel[:2] != b"MZ":
+    if len(kernel) < 0x40 or kernel[:2] != b"MZ" or kernel[0x38:0x3C] != b"ARM\x64":
         raise ValueError(
-            f"{image_path} does not look like an uncompressed ARM64 Image (magic={kernel[:4]!r})"
+            f"{image_path} does not look like an uncompressed ARM64 Image "
+            f"(magic0={kernel[:4]!r}, magic38={kernel[0x38:0x3C]!r})"
         )
     if len(kernel) > BOOT_PARTITION_SIZE - 1024 * 1024:
         raise ValueError(f"Kernel Image too large ({len(kernel)} B)")

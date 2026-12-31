@@ -34,6 +34,7 @@ FORBIDDEN_IMAGE_SUBSTRINGS = [
 
 REQUIRED_SYSTEM_MAP_SYMBOLS = [
     "lsm_selinux_ready",
+    "lsm_selinux_policy_cookie",
     "lsm_selinux_cred_sids",
     "bbg_init",
     "bb_file_permission",
@@ -60,9 +61,11 @@ def main() -> None:
     errors = []
     report = []
 
-    # 1. Check ARM64 Image magic
-    if img[:2] != b"MZ":
-        errors.append(f"Invalid ARM64 Image magic: {img[:4]!r}")
+    # 1. Check ARM64 Image magic (MZ + ARM\x64 at 0x38 per Linux arm64/booting.rst)
+    if len(img) < 0x40 or img[:2] != b"MZ" or img[0x38:0x3C] != b"ARM\x64":
+        errors.append(
+            f"Invalid ARM64 Image magic: head={img[:4]!r} off38={img[0x38:0x3C]!r}"
+        )
     report.append(f"Image size: {len(img)} bytes")
 
     # 2. Extract and check exact /proc/version banner
@@ -90,7 +93,11 @@ def main() -> None:
         built_lines = built_cfg_text.splitlines()
         leaks = [
             l for l in built_lines
-            if ("BBG" in l or "baseband_guard" in l or "Baseband Security Guard" in l)
+            if (
+                re.search(r"\bCONFIG_BBG\b|\bCONFIG_BBG_", l)
+                or "baseband_guard" in l
+                or "Baseband Security Guard" in l
+            )
         ]
         if leaks:
             errors.append(f"IKCONFIG leaks custom symbols: {leaks}")
