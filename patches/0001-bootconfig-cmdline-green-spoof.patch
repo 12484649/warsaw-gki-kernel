@@ -3,10 +3,10 @@
 # while second_stage_init PropertyInit() and userspace observe locked green state natively.
 
 diff --git a/fs/proc/bootconfig.c b/fs/proc/bootconfig.c
-index 2e244ad..49bcd17 100644
+index 2e244ad..affd85f 100644
 --- a/fs/proc/bootconfig.c
 +++ b/fs/proc/bootconfig.c
-@@ -9,25 +9,59 @@
+@@ -9,27 +9,95 @@
  #include <linux/seq_file.h>
  #include <linux/bootconfig.h>
  #include <linux/slab.h>
@@ -32,6 +32,22 @@ index 2e244ad..49bcd17 100644
  /* Rest size of buffer */
  #define rest(dst, end) ((end) > (dst) ? (end) - (dst) : 0)
  
++#define DEFAULT_VBMETA_DIGEST \
++	"6934940ac412ddc0880bcf95d6e9e93beb01a634c1a8fd4cd1d2c1e48b6c3d3f"
++
++static bool __init is_zero_or_empty_hex(const char *val)
++{
++	const char *p;
++
++	if (!val || !val[0])
++		return true;
++	for (p = val; *p; p++) {
++		if (*p != '0')
++			return false;
++	}
++	return true;
++}
++
 +static const char * __init sanitize_androidboot_value(const char *key,
 +						     const char *val,
 +						     size_t digest_len)
@@ -48,9 +64,14 @@ index 2e244ad..49bcd17 100644
 +		return "0";
 +	if (!strcmp(key, "androidboot.vbmeta.invalidate_on_error"))
 +		return "yes";
++	if (!strcmp(key, "androidboot.vbmeta.digest")) {
++		if (is_zero_or_empty_hex(val))
++			return DEFAULT_VBMETA_DIGEST;
++		return NULL;
++	}
 +	if (!strcmp(key, "androidboot.vbmeta.hash_alg")) {
 +		if (!val || !val[0] || !strcmp(val, "none")) {
-+			if (digest_len == 64)
++			if (digest_len == 0 || digest_len == 64)
 +				return "sha256";
 +			if (digest_len == 128)
 +				return "sha512";
@@ -64,14 +85,42 @@ index 2e244ad..49bcd17 100644
 +static int __init copy_xbc_key_value_list(char *dst, size_t size,
 +					  bool sanitize, size_t digest_len)
  {
++	static const struct {
++		const char *key;
++		const char *val;
++	} vbmeta_defaults[] = {
++		{ "androidboot.vbmeta.device_state", "locked" },
++		{ "androidboot.vbmeta.invalidate_on_error", "yes" },
++		{ "androidboot.vbmeta.avb_version", "1.2" },
++		{ "androidboot.vbmeta.hash_alg", "sha256" },
++		{ "androidboot.vbmeta.size", "19968" },
++		{ "androidboot.vbmeta.digest", DEFAULT_VBMETA_DIGEST },
++	};
++	bool seen[ARRAY_SIZE(vbmeta_defaults)] = { };
  	struct xbc_node *leaf, *vnode;
  	char *key, *end = dst + size;
 -	const char *val;
 +	const char *val, *override;
  	char q;
  	int ret = 0;
++	size_t i;
  
-@@ -44,7 +78,17 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 	key = kzalloc(XBC_KEYLEN_MAX, GFP_KERNEL);
+ 	if (!key)
+@@ -39,12 +107,30 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 		ret = xbc_node_compose_key(leaf, key, XBC_KEYLEN_MAX);
+ 		if (ret < 0)
+ 			break;
++		if (sanitize) {
++			for (i = 0; i < ARRAY_SIZE(vbmeta_defaults); i++) {
++				if (!strcmp(key, vbmeta_defaults[i].key)) {
++					seen[i] = true;
++					break;
++				}
++			}
++		}
+ 		ret = snprintf(dst, rest(dst, end), "%s = ", key);
+ 		if (ret < 0)
  			break;
  		dst += ret;
  		vnode = xbc_node_get_child(leaf);
@@ -90,7 +139,27 @@ index 2e244ad..49bcd17 100644
  			xbc_array_for_each_value(vnode, val) {
  				if (strchr(val, '"'))
  					q = '\'';
-@@ -71,9 +115,15 @@ out:
+@@ -63,6 +149,19 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 			dst += ret;
+ 		}
+ 	}
++
++	if (sanitize && ret >= 0) {
++		for (i = 0; i < ARRAY_SIZE(vbmeta_defaults); i++) {
++			if (seen[i])
++				continue;
++			ret = snprintf(dst, rest(dst, end), "%s = \"%s\"\n",
++				       vbmeta_defaults[i].key,
++				       vbmeta_defaults[i].val);
++			if (ret < 0)
++				break;
++			dst += ret;
++		}
++	}
+ out:
+ 	kfree(key);
+ 
+@@ -71,9 +170,15 @@ out:
  
  static int __init proc_boot_config_init(void)
  {
@@ -108,7 +177,7 @@ index 2e244ad..49bcd17 100644
  	if (len < 0)
  		return len;
  
-@@ -82,11 +132,27 @@ static int __init proc_boot_config_init(void)
+@@ -82,11 +187,27 @@ static int __init proc_boot_config_init(void)
  		if (!saved_boot_config)
  			return -ENOMEM;
  
