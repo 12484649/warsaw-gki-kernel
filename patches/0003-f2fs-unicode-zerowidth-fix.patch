@@ -1,0 +1,133 @@
+# Patch 0003: Fix F2FS/Unicode Default_Ignorable zero-width path enumeration bypass
+# Preserves Default_Ignorable_Code_Point bytes in utf8-norm.c and adds ignorable-only
+# linear lookup fallback with cond_resched/signal guard for legacy emoji files under lookup_mode=perf.
+
+diff --git a/fs/f2fs/dir.c b/fs/f2fs/dir.c
+index dc308b5..3136870 100644
+--- a/fs/f2fs/dir.c
++++ b/fs/f2fs/dir.c
+@@ -33,6 +33,8 @@ static inline bool f2fs_should_fallback_to_linear(struct inode *dir)
+ 
+ #if IS_ENABLED(CONFIG_UNICODE)
+ extern struct kmem_cache *f2fs_cf_name_slab;
++extern bool utf8_has_ignorable(const struct unicode_map *um,
++			       const struct qstr *str);
+ #endif
+ 
+ static unsigned long dir_blocks(struct inode *inode)
+@@ -380,6 +382,11 @@ start_find_bucket:
+ 			F2FS_I(dir)->clevel = level;
+ 		}
+ 	} else if (++bucket_no < nbucket) {
++		if (fatal_signal_pending(current)) {
++			*res_page = ERR_PTR(-ERESTARTSYS);
++			return NULL;
++		}
++		cond_resched();
+ 		goto start_find_bucket;
+ 	}
+ 	return NULL;
+@@ -424,8 +431,10 @@ start_find_entry:
+ 
+ out:
+ #if IS_ENABLED(CONFIG_UNICODE)
+-	if (f2fs_should_fallback_to_linear(dir) &&
+-		IS_CASEFOLDED(dir) && !de && use_hash) {
++	if (IS_CASEFOLDED(dir) && !de && !IS_ERR(*res_page) && use_hash &&
++	    (f2fs_should_fallback_to_linear(dir) ||
++	     (fname->usr_fname && fname->usr_fname->name &&
++	      utf8_has_ignorable(dir->i_sb->s_encoding, fname->usr_fname)))) {
+ 		use_hash = false;
+ 		goto start_find_entry;
+ 	}
+diff --git a/fs/unicode/utf8-norm.c b/fs/unicode/utf8-norm.c
+index 768f8ab..cafe392 100644
+--- a/fs/unicode/utf8-norm.c
++++ b/fs/unicode/utf8-norm.c
+@@ -397,7 +397,8 @@ ssize_t utf8nlen(const struct unicode_map *um, enum utf8_normalization n,
+ 		if (um->tables->utf8agetab[LEAF_GEN(leaf)] >
+ 		    um->ntab[n]->maxage)
+ 			ret += utf8clen(s);
+-		else if (LEAF_CCC(leaf) == DECOMPOSE)
++		else if (LEAF_CCC(leaf) == DECOMPOSE &&
++			 LEAF_STR(leaf)[0] != '\0')
+ 			ret += strlen(LEAF_STR(leaf));
+ 		else
+ 			ret += utf8clen(s);
+@@ -513,21 +514,19 @@ int utf8byte(struct utf8cursor *u8c)
+ 		    u8c->um->ntab[u8c->n]->maxage) {
+ 			ccc = STOPPER;
+ 		} else if (ccc == DECOMPOSE) {
+-			u8c->len -= utf8clen(u8c->s);
+-			u8c->p = u8c->s + utf8clen(u8c->s);
+-			u8c->s = LEAF_STR(leaf);
+-			/* Empty decomposition implies CCC 0. */
+-			if (*u8c->s == '\0') {
+-				if (u8c->ccc == STOPPER)
+-					continue;
++			if (LEAF_STR(leaf)[0] == '\0') {
++				/* Preserve Default_Ignorable_Code_Point bytes */
+ 				ccc = STOPPER;
+-				goto ccc_mismatch;
+-			}
++			} else {
++				u8c->len -= utf8clen(u8c->s);
++				u8c->p = u8c->s + utf8clen(u8c->s);
++				u8c->s = LEAF_STR(leaf);
+ 
+-			leaf = utf8lookup(u8c->um, u8c->n, u8c->hangul, u8c->s);
+-			if (!leaf)
+-				return -1;
+-			ccc = LEAF_CCC(leaf);
++				leaf = utf8lookup(u8c->um, u8c->n, u8c->hangul, u8c->s);
++				if (!leaf)
++					return -1;
++				ccc = LEAF_CCC(leaf);
++			}
+ 		}
+ 
+ 		/*
+@@ -586,6 +585,43 @@ ccc_mismatch:
+ 	}
+ }
+ 
++bool utf8_has_ignorable(const struct unicode_map *um, const struct qstr *str)
++{
++	const char *s;
++	size_t len;
++	unsigned char hangul[UTF8HANGULLEAF];
++
++	if (!um || !str || !str->name || !str->len)
++		return false;
++
++	s = (const char *)str->name;
++	len = str->len;
++	while (len && *s) {
++		utf8leaf_t *leaf;
++		int clen;
++
++		if (!((unsigned char)*s & 0x80)) {
++			s++;
++			len--;
++			continue;
++		}
++		leaf = utf8nlookup(um, UTF8_NFDICF, hangul, s, len);
++		if (!leaf)
++			return false;
++		if (um->tables->utf8agetab[LEAF_GEN(leaf)] <=
++		    um->ntab[UTF8_NFDICF]->maxage &&
++		    LEAF_CCC(leaf) == DECOMPOSE &&
++		    LEAF_STR(leaf)[0] == '\0')
++			return true;
++		clen = utf8clen(s);
++		if (clen > len)
++			return false;
++		s += clen;
++		len -= clen;
++	}
++	return false;
++}
++
+ #ifdef CONFIG_UNICODE_NORMALIZATION_SELFTEST_MODULE
+ EXPORT_SYMBOL_GPL(utf8version_is_supported);
+ EXPORT_SYMBOL_GPL(utf8nlen);

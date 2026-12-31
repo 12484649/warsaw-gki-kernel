@@ -1,0 +1,10 @@
+.ref_gki_src/
+.ref_bbg/
+.audit_*.md
+.codex_prompt.txt
+out/
+*.img
+Image
+Image.*
+*.log
+__pycache__/

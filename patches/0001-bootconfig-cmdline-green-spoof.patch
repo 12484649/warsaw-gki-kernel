@@ -1,0 +1,359 @@
+# Patch 0001: Rootless kernel-native verified boot state for /proc/bootconfig and /proc/cmdline
+# Gated on SELinux initialization so first_stage_init/fs_mgr_avb sees raw bootloader state
+# while second_stage_init PropertyInit() and userspace observe locked green state natively.
+
+diff --git a/fs/proc/bootconfig.c b/fs/proc/bootconfig.c
+index 2e244ad..49bcd17 100644
+--- a/fs/proc/bootconfig.c
++++ b/fs/proc/bootconfig.c
+@@ -9,25 +9,59 @@
+ #include <linux/seq_file.h>
+ #include <linux/bootconfig.h>
+ #include <linux/slab.h>
++#include <linux/string.h>
++#include "internal.h"
+ 
+-static char *saved_boot_config;
++static char *saved_boot_config __ro_after_init;
++static char *sanitized_boot_config __ro_after_init;
+ 
+ static int boot_config_proc_show(struct seq_file *m, void *v)
+ {
+-	if (saved_boot_config)
+-		seq_puts(m, saved_boot_config);
++	const char *buf = (lsm_selinux_ready() && sanitized_boot_config) ?
++			  sanitized_boot_config : saved_boot_config;
++
++	if (buf)
++		seq_puts(m, buf);
+ 	return 0;
+ }
+ 
+ /* Rest size of buffer */
+ #define rest(dst, end) ((end) > (dst) ? (end) - (dst) : 0)
+ 
++static const char * __init sanitize_androidboot_value(const char *key,
++						     const char *val,
++						     size_t digest_len)
++{
++	if (!strcmp(key, "androidboot.verifiedbootstate"))
++		return "green";
++	if (!strcmp(key, "androidboot.vbmeta.device_state"))
++		return "locked";
++	if (!strcmp(key, "androidboot.flash.locked"))
++		return "1";
++	if (!strcmp(key, "androidboot.veritymode"))
++		return "enforcing";
++	if (!strcmp(key, "androidboot.warranty_bit"))
++		return "0";
++	if (!strcmp(key, "androidboot.vbmeta.invalidate_on_error"))
++		return "yes";
++	if (!strcmp(key, "androidboot.vbmeta.hash_alg")) {
++		if (!val || !val[0] || !strcmp(val, "none")) {
++			if (digest_len == 64)
++				return "sha256";
++			if (digest_len == 128)
++				return "sha512";
++		}
++	}
++	return NULL;
++}
++
+ /* Return the needed total length if @size is 0 */
+-static int __init copy_xbc_key_value_list(char *dst, size_t size)
++static int __init copy_xbc_key_value_list(char *dst, size_t size,
++					  bool sanitize, size_t digest_len)
+ {
+ 	struct xbc_node *leaf, *vnode;
+ 	char *key, *end = dst + size;
+-	const char *val;
++	const char *val, *override;
+ 	char q;
+ 	int ret = 0;
+ 
+@@ -44,7 +78,17 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+ 			break;
+ 		dst += ret;
+ 		vnode = xbc_node_get_child(leaf);
+-		if (vnode) {
++		override = sanitize ?
++			   sanitize_androidboot_value(key, val, digest_len) :
++			   NULL;
++		if (override) {
++			q = strchr(override, '"') ? '\'' : '"';
++			ret = snprintf(dst, rest(dst, end), "%c%s%c\n",
++				       q, override, q);
++			if (ret < 0)
++				goto out;
++			dst += ret;
++		} else if (vnode) {
+ 			xbc_array_for_each_value(vnode, val) {
+ 				if (strchr(val, '"'))
+ 					q = '\'';
+@@ -71,9 +115,15 @@ out:
+ 
+ static int __init proc_boot_config_init(void)
+ {
+-	int len;
++	const char *digest;
++	size_t digest_len = 0;
++	int len, slen;
++
++	digest = xbc_find_value("androidboot.vbmeta.digest", NULL);
++	if (digest)
++		digest_len = strlen(digest);
+ 
+-	len = copy_xbc_key_value_list(NULL, 0);
++	len = copy_xbc_key_value_list(NULL, 0, false, digest_len);
+ 	if (len < 0)
+ 		return len;
+ 
+@@ -82,11 +132,27 @@ static int __init proc_boot_config_init(void)
+ 		if (!saved_boot_config)
+ 			return -ENOMEM;
+ 
+-		len = copy_xbc_key_value_list(saved_boot_config, len + 1);
++		len = copy_xbc_key_value_list(saved_boot_config, len + 1,
++					      false, digest_len);
+ 		if (len < 0) {
+ 			kfree(saved_boot_config);
++			saved_boot_config = NULL;
+ 			return len;
+ 		}
++
++		slen = copy_xbc_key_value_list(NULL, 0, true, digest_len);
++		if (slen > 0) {
++			sanitized_boot_config = kzalloc(slen + 1, GFP_KERNEL);
++			if (sanitized_boot_config) {
++				slen = copy_xbc_key_value_list(
++					sanitized_boot_config, slen + 1,
++					true, digest_len);
++				if (slen < 0) {
++					kfree(sanitized_boot_config);
++					sanitized_boot_config = NULL;
++				}
++			}
++		}
+ 	}
+ 
+ 	proc_create_single("bootconfig", 0, NULL, boot_config_proc_show);
+diff --git a/fs/proc/cmdline.c b/fs/proc/cmdline.c
+index a6f7612..accccc8 100644
+--- a/fs/proc/cmdline.c
++++ b/fs/proc/cmdline.c
+@@ -3,11 +3,153 @@
+ #include <linux/init.h>
+ #include <linux/proc_fs.h>
+ #include <linux/seq_file.h>
++#include <linux/slab.h>
++#include <linux/string.h>
+ #include "internal.h"
+ 
++static char *sanitized_command_line __ro_after_init;
++static unsigned int sanitized_command_line_len __ro_after_init;
++
++static size_t __init find_cmdline_digest_len(const char *src)
++{
++	const char *p = src;
++	bool in_quote = false;
++
++	while (*p) {
++		const char *tok;
++		size_t tok_len;
++
++		while (*p == ' ' || *p == '\t')
++			p++;
++		if (!*p)
++			break;
++		tok = p;
++		in_quote = false;
++		while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
++			if (*p == '"')
++				in_quote = !in_quote;
++			p++;
++		}
++		tok_len = p - tok;
++		if (tok_len > sizeof("androidboot.vbmeta.digest=") - 1 &&
++		    !strncmp(tok, "androidboot.vbmeta.digest=",
++			     sizeof("androidboot.vbmeta.digest=") - 1)) {
++			const char *v = tok + sizeof("androidboot.vbmeta.digest=") - 1;
++			size_t vlen = tok_len - (sizeof("androidboot.vbmeta.digest=") - 1);
++
++			if (vlen >= 2 && v[0] == '"' && v[vlen - 1] == '"')
++				vlen -= 2;
++			return vlen;
++		}
++	}
++	return 0;
++}
++
++static const char * __init sanitize_cmdline_val(const char *key, size_t klen,
++						const char *val, size_t vlen,
++						size_t digest_len)
++{
++#define MATCH_KEY(lit) (klen == sizeof(lit) - 1 && !memcmp(key, lit, sizeof(lit) - 1))
++	if (MATCH_KEY("androidboot.verifiedbootstate"))
++		return "green";
++	if (MATCH_KEY("androidboot.vbmeta.device_state"))
++		return "locked";
++	if (MATCH_KEY("androidboot.flash.locked"))
++		return "1";
++	if (MATCH_KEY("androidboot.veritymode"))
++		return "enforcing";
++	if (MATCH_KEY("androidboot.warranty_bit"))
++		return "0";
++	if (MATCH_KEY("androidboot.vbmeta.invalidate_on_error"))
++		return "yes";
++	if (MATCH_KEY("androidboot.vbmeta.hash_alg")) {
++		if (vlen == 0 || (vlen == 4 && !memcmp(val, "none", 4))) {
++			if (digest_len == 64)
++				return "sha256";
++			if (digest_len == 128)
++				return "sha512";
++		}
++	}
++#undef MATCH_KEY
++	return NULL;
++}
++
++static size_t __init build_sanitized_cmdline(const char *src, char *dst,
++					     size_t digest_len)
++{
++	const char *p = src;
++	size_t out = 0;
++
++	while (*p) {
++		const char *ws_start = p;
++		const char *tok, *eq = NULL;
++		bool in_quote = false;
++		size_t ws_len, tok_len;
++
++		while (*p == ' ' || *p == '\t')
++			p++;
++		ws_len = p - ws_start;
++		if (ws_len) {
++			if (dst)
++				memcpy(dst + out, ws_start, ws_len);
++			out += ws_len;
++		}
++		if (!*p)
++			break;
++
++		tok = p;
++		while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
++			if (*p == '"')
++				in_quote = !in_quote;
++			else if (*p == '=' && !eq && !in_quote)
++				eq = p;
++			p++;
++		}
++		tok_len = p - tok;
++
++		if (eq) {
++			size_t klen = eq - tok;
++			const char *v = eq + 1;
++			size_t vlen = p - v;
++			bool quoted = (vlen >= 2 && v[0] == '"' && v[vlen - 1] == '"');
++			const char *raw_v = quoted ? v + 1 : v;
++			size_t raw_vlen = quoted ? vlen - 2 : vlen;
++			const char *rep = sanitize_cmdline_val(tok, klen, raw_v,
++							       raw_vlen,
++							       digest_len);
++			if (rep) {
++				size_t rlen = strlen(rep);
++
++				if (dst) {
++					memcpy(dst + out, tok, klen + 1);
++					if (quoted)
++						dst[out + klen + 1] = '"';
++					memcpy(dst + out + klen + 1 + quoted,
++					       rep, rlen);
++					if (quoted)
++						dst[out + klen + 1 + quoted + rlen] = '"';
++				}
++				out += klen + 1 + rlen + (quoted ? 2 : 0);
++				continue;
++			}
++		}
++
++		if (dst)
++			memcpy(dst + out, tok, tok_len);
++		out += tok_len;
++	}
++
++	if (dst)
++		dst[out] = '\0';
++	return out;
++}
++
+ static int cmdline_proc_show(struct seq_file *m, void *v)
+ {
+-	seq_puts(m, saved_command_line);
++	const char *buf = (lsm_selinux_ready() && sanitized_command_line) ?
++			  sanitized_command_line : saved_command_line;
++
++	seq_puts(m, buf);
+ 	seq_putc(m, '\n');
+ 	return 0;
+ }
+@@ -15,10 +157,21 @@ static int cmdline_proc_show(struct seq_file *m, void *v)
+ static int __init proc_cmdline_init(void)
+ {
+ 	struct proc_dir_entry *pde;
++	size_t digest_len, slen;
++
++	digest_len = find_cmdline_digest_len(saved_command_line);
++	slen = build_sanitized_cmdline(saved_command_line, NULL, digest_len);
++	sanitized_command_line = kzalloc(slen + 1, GFP_KERNEL);
++	if (sanitized_command_line) {
++		build_sanitized_cmdline(saved_command_line,
++					sanitized_command_line, digest_len);
++		sanitized_command_line_len = slen;
++	}
+ 
+ 	pde = proc_create_single("cmdline", 0, NULL, cmdline_proc_show);
+ 	pde_make_permanent(pde);
+-	pde->size = saved_command_line_len + 1;
++	pde->size = (sanitized_command_line ?
++		     sanitized_command_line_len : saved_command_line_len) + 1;
+ 	return 0;
+ }
+ fs_initcall(proc_cmdline_init);
+diff --git a/fs/proc/internal.h b/fs/proc/internal.h
+index fe37813..da4da25 100644
+--- a/fs/proc/internal.h
++++ b/fs/proc/internal.h
+@@ -335,3 +335,12 @@ static inline void pde_force_lookup(struct proc_dir_entry *pde)
+ 	/* /proc/net/ entries can be changed under us by setns(CLONE_NEWNET) */
+ 	pde->proc_dops = &proc_net_dentry_ops;
+ }
++
++#ifdef CONFIG_SECURITY_SELINUX
++extern bool lsm_selinux_ready(void);
++#else
++static inline bool lsm_selinux_ready(void)
++{
++	return false;
++}
++#endif
+diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
+index f01c074..83e42da 100644
+--- a/security/selinux/selinuxfs.c
++++ b/security/selinux/selinuxfs.c
+@@ -2180,3 +2180,16 @@ static int __init init_sel_fs(void)
+ }
+ 
+ __initcall(init_sel_fs);
++
++bool lsm_selinux_ready(void)
++{
++	return selinux_initialized();
++}
++
++void lsm_selinux_cred_sids(const struct cred *cred, u32 *sid, u32 *osid)
++{
++	const struct task_security_struct *tsec = selinux_cred(cred);
++
++	*sid = tsec->sid;
++	*osid = tsec->osid;
++}

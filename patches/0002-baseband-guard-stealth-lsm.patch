@@ -1,0 +1,659 @@
+# Patch 0002: Hardened Kleaf-clean Baseband-Guard LSM hidden from /sys/kernel/security/lsm & dmesg
+# Fixes upstream IS_ERR NULL-deref, SMP hashtable lock/RCU, flask.h Kbuild race, Clang 18
+# pointer-sign + SECSID_NULL race, and bootconfig slot_suffix detection on SM8750.
+
+diff --git a/security/Kconfig b/security/Kconfig
+index 39af8b8..2c35166 100644
+--- a/security/Kconfig
++++ b/security/Kconfig
+@@ -269,7 +269,7 @@ config LSM
+ 	default "landlock,lockdown,yama,loadpin,safesetid,apparmor,selinux,smack,tomoyo,bpf" if DEFAULT_SECURITY_APPARMOR
+ 	default "landlock,lockdown,yama,loadpin,safesetid,tomoyo,bpf" if DEFAULT_SECURITY_TOMOYO
+ 	default "landlock,lockdown,yama,loadpin,safesetid,bpf" if DEFAULT_SECURITY_DAC
+-	default "landlock,lockdown,yama,loadpin,safesetid,selinux,smack,tomoyo,apparmor,bpf"
++	default "landlock,lockdown,yama,loadpin,safesetid,selinux,baseband_guard,smack,tomoyo,apparmor,bpf"
+ 	help
+ 	  A comma-separated list of LSMs, in initialization order.
+ 	  Any LSMs left off this list, except for those with order
+@@ -280,6 +280,7 @@ config LSM
+ 	  If unsure, leave this as the default.
+ 
+ source "security/Kconfig.hardening"
++source "security/baseband-guard/Kconfig"
+ 
+ endmenu
+ 
+diff --git a/security/Makefile b/security/Makefile
+index 18121f8..38b320b 100644
+--- a/security/Makefile
++++ b/security/Makefile
+@@ -24,6 +24,7 @@ obj-$(CONFIG_SECURITY_LOCKDOWN_LSM)	+= lockdown/
+ obj-$(CONFIG_CGROUPS)			+= device_cgroup.o
+ obj-$(CONFIG_BPF_LSM)			+= bpf/
+ obj-$(CONFIG_SECURITY_LANDLOCK)		+= landlock/
++obj-$(CONFIG_BBG)			+= baseband-guard/
+ 
+ # Object integrity file lists
+ obj-$(CONFIG_INTEGRITY)			+= integrity/
+diff --git a/security/baseband-guard/Kconfig b/security/baseband-guard/Kconfig
+new file mode 100644
+index 0000000..412f129
+--- /dev/null
++++ b/security/baseband-guard/Kconfig
+@@ -0,0 +1,28 @@
++config BBG
++	bool "Enable Baseband Guard (Anti-Format)"
++	default y
++	depends on SECURITY && SECURITY_SELINUX
++	help
++	  Lightweight LSM protecting critical baseband and firmware partitions
++	  from unauthorized writes by untrusted domains.
++
++config BBG_BLOCK_BOOT
++	bool "Enable Baseband Protection for Boot Partition"
++	depends on BBG
++	default n
++	help
++	  Block writes to boot/init_boot/vendor_boot partitions from untrusted domains.
++
++config BBG_BLOCK_RECOVERY
++	bool "Enable Baseband Protection for Recovery Partition"
++	depends on BBG
++	default n
++	help
++	  Block writes to recovery partition from untrusted domains.
++
++config BBG_DEBUG
++	bool "Enable Baseband Guard Debug Logging"
++	depends on BBG
++	default n
++	help
++	  Emit kernel log messages on Baseband Guard deny events.
+diff --git a/security/baseband-guard/Makefile b/security/baseband-guard/Makefile
+new file mode 100644
+index 0000000..9937259
+--- /dev/null
++++ b/security/baseband-guard/Makefile
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0
++bbg-objs += baseband_guard.o
++bbg-objs += tracing.o
++bbg-objs += blkdev_helper.o
++
++ccflags-y += -I$(srctree)/block
++
++obj-$(CONFIG_BBG) += bbg.o
+diff --git a/security/baseband-guard/baseband_guard.c b/security/baseband-guard/baseband_guard.c
+new file mode 100644
+index 0000000..90ef109
+--- /dev/null
++++ b/security/baseband-guard/baseband_guard.c
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/security.h>
++#include <linux/lsm_hooks.h>
++#include <linux/fs.h>
++#include <linux/binfmts.h>
++#include <linux/namei.h>
++#include <linux/blk_types.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/errno.h>
++#include <linux/cred.h>
++#include <linux/dcache.h>
++#include <linux/hashtable.h>
++#include <linux/rcupdate.h>
++#include <linux/spinlock.h>
++#include <uapi/linux/fs.h>
++#include <uapi/linux/blkpg.h>
++
++#include "baseband_guard.h"
++#include "tracing.h"
++
++struct device_hash_node {
++	dev_t dev;
++	struct hlist_node h;
++};
++
++static DEFINE_HASHTABLE(allowed_devs, 7);
++static DEFINE_SPINLOCK(allowed_devs_lock);
++
++static bool allow_has(dev_t dev)
++{
++	struct device_hash_node *p;
++	bool found = false;
++
++	rcu_read_lock();
++	hash_for_each_possible_rcu(allowed_devs, p, h, (u64)dev) {
++		if (p->dev == dev) {
++			found = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return found;
++}
++
++static void allow_add(dev_t dev)
++{
++	struct device_hash_node *p, *n;
++	unsigned long flags;
++
++	if (!dev || allow_has(dev))
++		return;
++
++	n = kmalloc(sizeof(*n), GFP_ATOMIC);
++	if (!n)
++		return;
++	n->dev = dev;
++
++	spin_lock_irqsave(&allowed_devs_lock, flags);
++	hash_for_each_possible(allowed_devs, p, h, (u64)dev) {
++		if (p->dev == dev) {
++			spin_unlock_irqrestore(&allowed_devs_lock, flags);
++			kfree(n);
++			return;
++		}
++	}
++	hash_add_rcu(allowed_devs, &n->h, (u64)dev);
++	spin_unlock_irqrestore(&allowed_devs_lock, flags);
++	bb_pr("allow-cache dev %u:%u\n", MAJOR(dev), MINOR(dev));
++}
++
++static bool reverse_allow_match_and_cache(dev_t cur)
++{
++	if (!cur)
++		return false;
++	if (bbg_is_named_device(cur, "zram") ||
++	    is_allowed_partition_dev_resolve(cur)) {
++		allow_add(cur);
++		return true;
++	}
++	return false;
++}
++
++static int deny(const char *why, struct inode *inode, unsigned int cmd_opt)
++{
++#ifdef CONFIG_BBG_DEBUG
++	dev_t dev = inode ? inode->i_rdev : 0;
++
++	bb_pr_rl("deny %s cmd=0x%x dev=%u:%u pid=%d comm=%s\n",
++		 why, cmd_opt, MAJOR(dev), MINOR(dev),
++		 current->pid, current->comm);
++#endif
++	if (!BB_ENFORCING)
++		return 0;
++	return -EPERM;
++}
++
++static int bb_file_permission(struct file *file, int mask)
++{
++	struct inode *inode;
++
++	if (likely(current_process_trusted()))
++		return 0;
++	if (!(mask & MAY_WRITE) || !file)
++		return 0;
++
++	inode = file_inode(file);
++	if (likely(!S_ISBLK(inode->i_mode)))
++		return 0;
++
++	if (allow_has(inode->i_rdev) ||
++	    reverse_allow_match_and_cache(inode->i_rdev))
++		return 0;
++
++	return deny("write", inode, 0);
++}
++
++static int bb_inode_setattr(struct dentry *dentry, struct iattr *iattr)
++{
++	struct inode *inode;
++
++	if (likely(current_process_trusted()))
++		return 0;
++
++	inode = d_inode(dentry);
++	if (likely(!inode || !S_ISBLK(inode->i_mode)))
++		return 0;
++
++	if (allow_has(inode->i_rdev) ||
++	    reverse_allow_match_and_cache(inode->i_rdev))
++		return 0;
++
++	return deny("setattr", inode, 0);
++}
++
++static inline bool is_destructive_ioctl(unsigned int cmd)
++{
++	switch (cmd) {
++	case BLKDISCARD:
++	case BLKSECDISCARD:
++	case BLKZEROOUT:
++#ifdef BLKPG
++	case BLKPG:
++#endif
++#ifdef BLKTRIM
++	case BLKTRIM:
++#endif
++#ifdef BLKRRPART
++	case BLKRRPART:
++#endif
++#ifdef BLKSETRO
++	case BLKSETRO:
++#endif
++#ifdef BLKSETBADSECTORS
++	case BLKSETBADSECTORS:
++#endif
++		return true;
++	default:
++		return false;
++	}
++}
++
++static int bb_file_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct inode *inode;
++
++	if (!file)
++		return 0;
++	inode = file_inode(file);
++	if (likely(!S_ISBLK(inode->i_mode)))
++		return 0;
++	if (!is_destructive_ioctl(cmd))
++		return 0;
++	if (likely(current_process_trusted()))
++		return 0;
++
++	if (allow_has(inode->i_rdev) ||
++	    reverse_allow_match_and_cache(inode->i_rdev))
++		return 0;
++
++	return deny("ioctl", inode, cmd);
++}
++
++static int bb_file_ioctl_compat(struct file *file, unsigned int cmd,
++				unsigned long arg)
++{
++	return bb_file_ioctl(file, cmd, arg);
++}
++
++static struct security_hook_list bb_hooks[] = {
++	LSM_HOOK_INIT(file_permission,     bb_file_permission),
++	LSM_HOOK_INIT(file_ioctl,          bb_file_ioctl),
++	LSM_HOOK_INIT(file_ioctl_compat,   bb_file_ioctl_compat),
++	LSM_HOOK_INIT(inode_setattr,       bb_inode_setattr),
++	LSM_HOOK_INIT(bprm_creds_for_exec, bb_bprm_set_creds),
++	LSM_HOOK_INIT(cred_transfer,       bb_cred_transfer),
++	LSM_HOOK_INIT(cred_prepare,        bb_cred_prepare),
++};
++
++static int __init bbg_init(void)
++{
++	bbg_init_slot_suffix();
++	security_add_hooks(bb_hooks, ARRAY_SIZE(bb_hooks), "baseband_guard");
++	return 0;
++}
++
++DEFINE_LSM(baseband_guard) = {
++	.name = "baseband_guard",
++	.init = bbg_init,
++	.blobs = &bbg_blob_sizes,
++};
+diff --git a/security/baseband-guard/baseband_guard.h b/security/baseband-guard/baseband_guard.h
+new file mode 100644
+index 0000000..70fc604
+--- /dev/null
++++ b/security/baseband-guard/baseband_guard.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _BASEBAND_GUARD_H_
++#define _BASEBAND_GUARD_H_
++
++#include <linux/types.h>
++#include <linux/printk.h>
++#include <linux/kernel.h>
++
++#define BB_ENFORCING 1
++
++#ifdef CONFIG_BBG_DEBUG
++#define bb_pr(fmt, ...)    pr_debug("bbg: " fmt, ##__VA_ARGS__)
++#define bb_pr_rl(fmt, ...) pr_info_ratelimited("bbg: " fmt, ##__VA_ARGS__)
++#else
++#define bb_pr(fmt, ...)    do { } while (0)
++#define bb_pr_rl(fmt, ...) do { } while (0)
++#endif
++
++static const char * const allowlist_names[] = {
++#ifndef CONFIG_BBG_BLOCK_BOOT
++	"boot", "init_boot",
++	"vendor_boot", "vendor_kernel_boot",
++#endif
++	"dtbo",
++	"userdata", "cache", "metadata", "misc",
++	"vbmeta", "vbmeta_system", "vbmeta_vendor",
++#ifndef CONFIG_BBG_BLOCK_RECOVERY
++	"recovery",
++#endif
++};
++static const size_t allowlist_cnt = ARRAY_SIZE(allowlist_names);
++
++extern void bbg_init_slot_suffix(void);
++extern bool bbg_is_named_device(dev_t dev, const char *name_prefix);
++extern bool is_allowed_partition_dev_resolve(dev_t dev);
++
++#endif /* _BASEBAND_GUARD_H_ */
+diff --git a/security/baseband-guard/blkdev_helper.c b/security/baseband-guard/blkdev_helper.c
+new file mode 100644
+index 0000000..f23f400
+--- /dev/null
++++ b/security/baseband-guard/blkdev_helper.c
+@@ -0,0 +1,137 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/init.h>
++#include <linux/blkdev.h>
++#include <linux/bootconfig.h>
++#include <linux/err.h>
++#include <linux/string.h>
++
++#include "baseband_guard.h"
++#include "blk.h"
++
++static const char *bbg_slot_suffix __ro_after_init;
++
++void __init bbg_init_slot_suffix(void)
++{
++	const char *p = NULL;
++
++#ifdef CONFIG_BOOT_CONFIG
++	p = xbc_find_value("androidboot.slot_suffix", NULL);
++#endif
++	if (p && p[0] == '_' && (p[1] == 'a' || p[1] == 'b') && p[2] == '\0') {
++		bbg_slot_suffix = (p[1] == 'a') ? "_a" : "_b";
++		return;
++	}
++
++	if (saved_command_line) {
++		p = strstr(saved_command_line, "androidboot.slot_suffix=");
++		if (p) {
++			p += sizeof("androidboot.slot_suffix=") - 1;
++			if (p[0] == '_' && (p[1] == 'a' || p[1] == 'b'))
++				bbg_slot_suffix = (p[1] == 'a') ? "_a" : "_b";
++		}
++	}
++}
++
++bool bbg_is_named_device(dev_t dev, const char *name_prefix)
++{
++	struct block_device *bdev;
++	bool match = false;
++
++	if (!dev || !name_prefix)
++		return false;
++
++	bdev = blkdev_get_no_open(dev);
++	if (IS_ERR_OR_NULL(bdev))
++		return false;
++
++	if (bdev->bd_disk) {
++		const char *disk_name = bdev->bd_disk->disk_name;
++		size_t prefix_len = strlen(name_prefix);
++
++		match = (strncmp(disk_name, name_prefix, prefix_len) == 0);
++	}
++
++	blkdev_put_no_open(bdev);
++	return match;
++}
++
++static bool partition_name_matches(const char *partition_name,
++				   size_t partition_len,
++				   const char *base_name,
++				   const char *suffix)
++{
++	size_t base_len, suffix_len;
++
++	if (!partition_name || !base_name || !suffix)
++		return false;
++
++	base_len = strlen(base_name);
++	suffix_len = strlen(suffix);
++	if (partition_len != base_len + suffix_len)
++		return false;
++
++	return !memcmp(partition_name, base_name, base_len) &&
++	       !memcmp(partition_name + base_len, suffix, suffix_len);
++}
++
++static bool partition_name_in_allowlist(const char *name, size_t max_len)
++{
++	size_t name_len, i;
++
++	if (!name || !max_len)
++		return false;
++
++	name_len = strnlen(name, max_len);
++	if (!name_len || name_len == max_len)
++		return false;
++
++	for (i = 0; i < allowlist_cnt; i++) {
++		const char *allowed = allowlist_names[i];
++		size_t allowed_len;
++
++		if (!allowed)
++			continue;
++
++		allowed_len = strlen(allowed);
++		if (name_len == allowed_len &&
++		    !memcmp(name, allowed, name_len))
++			return true;
++
++		if (bbg_slot_suffix) {
++			if (partition_name_matches(name, name_len,
++						   allowed, bbg_slot_suffix))
++				return true;
++			continue;
++		}
++
++		if (partition_name_matches(name, name_len, allowed, "_a") ||
++		    partition_name_matches(name, name_len, allowed, "_b"))
++			return true;
++	}
++
++	return false;
++}
++
++bool is_allowed_partition_dev_resolve(dev_t dev)
++{
++	struct block_device *bdev;
++	const struct partition_meta_info *info;
++	bool allowed = false;
++
++	if (!dev)
++		return false;
++
++	bdev = blkdev_get_no_open(dev);
++	if (IS_ERR_OR_NULL(bdev))
++		return false;
++
++	info = READ_ONCE(bdev->bd_meta_info);
++	if (info) {
++		allowed = partition_name_in_allowlist(
++			(const char *)info->volname,
++			sizeof(info->volname));
++	}
++
++	blkdev_put_no_open(bdev);
++	return allowed;
++}
+diff --git a/security/baseband-guard/tracing.c b/security/baseband-guard/tracing.c
+new file mode 100644
+index 0000000..cc40c4d
+--- /dev/null
++++ b/security/baseband-guard/tracing.c
+@@ -0,0 +1,102 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/security.h>
++#include <linux/errno.h>
++#include <linux/cred.h>
++#include <linux/binfmts.h>
++#include <linux/atomic.h>
++
++#include "baseband_guard.h"
++#include "tracing.h"
++
++#define BBG_SECSID_INVALID	0xffffffffU
++
++extern bool lsm_selinux_ready(void);
++extern void lsm_selinux_cred_sids(const struct cred *cred, u32 *sid, u32 *osid);
++
++struct lsm_blob_sizes bbg_blob_sizes __ro_after_init = {
++	.lbs_cred = sizeof(struct bbg_cred_security_struct),
++};
++
++int bb_cred_prepare(struct cred *new, const struct cred *old, gfp_t gfp)
++{
++	const struct bbg_cred_security_struct *old_tsec = bbg_cred(old);
++	struct bbg_cred_security_struct *tsec = bbg_cred(new);
++
++	*tsec = *old_tsec;
++	return 0;
++}
++
++void bb_cred_transfer(struct cred *new, const struct cred *old)
++{
++	const struct bbg_cred_security_struct *old_tsec = bbg_cred(old);
++	struct bbg_cred_security_struct *tsec = bbg_cred(new);
++
++	*tsec = *old_tsec;
++}
++
++static inline bool sid_matches(u32 sid, u32 target)
++{
++	return target != 0 && target != BBG_SECSID_INVALID && sid == target;
++}
++
++static u32 resolve_secctx_sid(const char *ctx, u32 len)
++{
++	u32 tmp = 0;
++
++	if (security_secctx_to_secid(ctx, len, &tmp) != 0 || tmp == 0)
++		return BBG_SECSID_INVALID;
++	return tmp;
++}
++
++int bb_bprm_set_creds(struct linux_binprm *bprm)
++{
++	static u32 su_sid = BBG_SECSID_INVALID;
++	static u32 magisk_sid = BBG_SECSID_INVALID;
++	static u32 ksu_sid = BBG_SECSID_INVALID;
++	static bool sids_resolved;
++	u32 old_sid = 0, old_osid = 0, new_sid = 0, new_osid = 0;
++	u32 cur_su, cur_magisk, cur_ksu;
++	const struct bbg_cred_security_struct *old_bbg_tsec;
++	struct bbg_cred_security_struct *new_bbg_tsec;
++
++	old_bbg_tsec = bbg_cred(current_cred());
++	new_bbg_tsec = bbg_cred(bprm->cred);
++	new_bbg_tsec->is_untrusted_process = old_bbg_tsec->is_untrusted_process;
++
++	if (new_bbg_tsec->is_untrusted_process)
++		return 0;
++
++	if (unlikely(!lsm_selinux_ready()))
++		return 0;
++
++	if (unlikely(!smp_load_acquire(&sids_resolved))) {
++		WRITE_ONCE(su_sid, resolve_secctx_sid("u:r:su:s0",
++						      sizeof("u:r:su:s0") - 1));
++		WRITE_ONCE(magisk_sid, resolve_secctx_sid("u:r:magisk:s0",
++							  sizeof("u:r:magisk:s0") - 1));
++		WRITE_ONCE(ksu_sid, resolve_secctx_sid("u:r:ksu:s0",
++						       sizeof("u:r:ksu:s0") - 1));
++		smp_store_release(&sids_resolved, true);
++	}
++
++	cur_su = READ_ONCE(su_sid);
++	cur_magisk = READ_ONCE(magisk_sid);
++	cur_ksu = READ_ONCE(ksu_sid);
++
++	lsm_selinux_cred_sids(current_cred(), &old_sid, &old_osid);
++	lsm_selinux_cred_sids(bprm->cred, &new_sid, &new_osid);
++
++	if (unlikely(
++		sid_matches(old_sid, cur_su) || sid_matches(old_osid, cur_su) ||
++		sid_matches(new_sid, cur_su) || sid_matches(new_osid, cur_su) ||
++		sid_matches(old_sid, cur_ksu) || sid_matches(old_osid, cur_ksu) ||
++		sid_matches(new_sid, cur_ksu) || sid_matches(new_osid, cur_ksu) ||
++		sid_matches(old_sid, cur_magisk) || sid_matches(old_osid, cur_magisk) ||
++		sid_matches(new_sid, cur_magisk) || sid_matches(new_osid, cur_magisk)
++	)) {
++		new_bbg_tsec->is_untrusted_process = 1;
++		bb_pr_rl("pid %d marked untrusted\n", current->pid);
++	}
++
++	return 0;
++}
+diff --git a/security/baseband-guard/tracing.h b/security/baseband-guard/tracing.h
+new file mode 100644
+index 0000000..f3a53ab
+--- /dev/null
++++ b/security/baseband-guard/tracing.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _BBG_TRACING_H_
++#define _BBG_TRACING_H_
++
++#include <linux/cred.h>
++#include <linux/lsm_hooks.h>
++
++struct bbg_cred_security_struct {
++	unsigned is_untrusted_process:1;
++};
++
++extern struct lsm_blob_sizes bbg_blob_sizes;
++
++extern int bb_cred_prepare(struct cred *new, const struct cred *old, gfp_t gfp);
++extern void bb_cred_transfer(struct cred *new, const struct cred *old);
++extern int bb_bprm_set_creds(struct linux_binprm *bprm);
++
++static inline struct bbg_cred_security_struct *bbg_cred(const struct cred *cred)
++{
++	return cred->security + bbg_blob_sizes.lbs_cred;
++}
++
++static inline int current_process_trusted(void)
++{
++	const struct bbg_cred_security_struct *bbg_tsec = bbg_cred(current_cred());
++
++	return !bbg_tsec->is_untrusted_process;
++}
++
++#endif /* _BBG_TRACING_H_ */
+diff --git a/security/security.c b/security/security.c
+index b614483..4ca5899 100644
+--- a/security/security.c
++++ b/security/security.c
+@@ -343,7 +343,9 @@ static void __init report_lsm_order(void)
+ 		if (is_enabled(early))
+ 			pr_cont("%s%s", first++ == 0 ? "" : ",", early->name);
+ 	for (lsm = ordered_lsms; *lsm; lsm++)
+-		if (is_enabled(*lsm))
++		if (is_enabled(*lsm) &&
++		    (!IS_ENABLED(CONFIG_BBG) ||
++		     strcmp((*lsm)->name, "baseband_guard")))
+ 			pr_cont("%s%s", first++ == 0 ? "" : ",", (*lsm)->name);
+ 
+ 	pr_cont("\n");
+@@ -492,6 +494,9 @@ static int lsm_append(const char *new, char **result)
+ {
+ 	char *cp;
+ 
++	if (IS_ENABLED(CONFIG_BBG) && new && !strcmp(new, "baseband_guard"))
++		return 0;
++
+ 	if (*result == NULL) {
+ 		*result = kstrdup(new, GFP_KERNEL);
+ 		if (*result == NULL)

@@ -1,0 +1,25 @@
+# Patch 0004: Sanitize /proc/config.gz (IKCONFIG) to match stock GKI 6.6.118 config 1:1
+
+diff --git a/kernel/Makefile b/kernel/Makefile
+index dd97eb4..c32e082 100644
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -153,8 +153,17 @@ $(obj)/config_data.gz: $(obj)/config_data FORCE
+ 
+ filechk_cat = cat $<
+ 
++filechk_sanitized_config = sed \
++	-e '/^CONFIG_BBG/d' \
++	-e '/^\# CONFIG_BBG/d' \
++	-e '/Baseband Security Guard/d' \
++	-e 's/,baseband_guard//g' \
++	-e 's/baseband_guard,//g' \
++	-e 's/"baseband_guard"/""/g' \
++	$<
++
+ $(obj)/config_data: $(KCONFIG_CONFIG) FORCE
+-	$(call filechk,cat)
++	$(call filechk,sanitized_config)
+ 
+ $(obj)/kheaders.o: $(obj)/kheaders_data.tar.xz
+ 
