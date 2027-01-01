@@ -24,7 +24,7 @@ diff --git a/drivers/android/oplus_sync/oplus_sync.c b/drivers/android/oplus_syn
 new file mode 100644
 --- /dev/null
 +++ b/drivers/android/oplus_sync/oplus_sync.c
-@@ -0,0 +1,338 @@
+@@ -0,0 +1,384 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * ColorOS /dev/oplus_sync software sync timeline & fence driver
