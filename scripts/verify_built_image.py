@@ -42,7 +42,21 @@ REQUIRED_SYSTEM_MAP_SYMBOLS = [
     "bb_inode_setattr",
     "bb_bprm_set_creds",
     "utf8_has_ignorable",
+    "hans_core_init",
+    "hans_report",
 ]
+
+
+def parse_symvers(path: Path) -> dict[str, tuple[str, str]]:
+    """Parse Module.symvers / vmlinux.symvers -> {symbol: (crc, export_type)}."""
+    syms: dict[str, tuple[str, str]] = {}
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        parts = line.split("\t")
+        if len(parts) < 4:
+            parts = line.split()
+        if len(parts) >= 4:
+            syms[parts[1]] = (parts[0].lower(), parts[3])
+    return syms
 
 
 def main() -> None:
@@ -50,6 +64,8 @@ def main() -> None:
     ap.add_argument("--image", required=True, type=Path)
     ap.add_argument("--system-map", required=True, type=Path)
     ap.add_argument("--stock-config", required=True, type=Path)
+    ap.add_argument("--symvers", type=Path, default=None)
+    ap.add_argument("--stock-symvers", type=Path, default=None)
     ap.add_argument("--out-config", required=True, type=Path)
     ap.add_argument("--out-report", required=True, type=Path)
     args = ap.parse_args()
@@ -145,6 +161,38 @@ def main() -> None:
     report.append(f"Required patch symbols present: {len(REQUIRED_SYSTEM_MAP_SYMBOLS) - len(missing)}/{len(REQUIRED_SYSTEM_MAP_SYMBOLS)}")
     if missing:
         errors.append(f"Missing expected symbols in System.map: {missing}")
+
+    # 6. Strict 9,116-symbol KMI CRC parity gate vs stock vmlinux.symvers
+    if args.symvers or args.stock_symvers:
+        if not (args.symvers and args.stock_symvers):
+            errors.append("Both --symvers and --stock-symvers must be provided together")
+        elif not args.symvers.is_file() or not args.stock_symvers.is_file():
+            errors.append(
+                f"Symvers file missing: built={args.symvers.is_file()} stock={args.stock_symvers.is_file()}"
+            )
+        else:
+            stock_syms = parse_symvers(args.stock_symvers)
+            built_syms = parse_symvers(args.symvers)
+            missing_kmi = sorted(s for s in stock_syms if s not in built_syms)
+            changed_kmi = sorted(
+                (s, stock_syms[s][0], built_syms[s][0])
+                for s in stock_syms
+                if s in built_syms and stock_syms[s][0] != built_syms[s][0]
+            )
+            extra_kmi = sorted(s for s in built_syms if s not in stock_syms)
+            report.append(
+                f"KMI symvers parity: stock={len(stock_syms)} built={len(built_syms)} "
+                f"missing={len(missing_kmi)} changed_crc={len(changed_kmi)} extra={len(extra_kmi)}"
+            )
+            if missing_kmi:
+                errors.append(
+                    f"KMI regression: {len(missing_kmi)} stock symbols missing (first 20): {missing_kmi[:20]}"
+                )
+            if changed_kmi:
+                sample = [f"{s}: stock={sc} built={bc}" for s, sc, bc in changed_kmi[:20]]
+                errors.append(
+                    f"KMI CRC regression: {len(changed_kmi)} symbols changed CRC (first 20): {sample}"
+                )
 
     if errors:
         report.append("STATUS: FAILED")

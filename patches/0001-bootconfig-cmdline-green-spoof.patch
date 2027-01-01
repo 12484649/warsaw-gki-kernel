@@ -1,19 +1,24 @@
-# Patch 0001: Rootless kernel-native verified boot state for /proc/bootconfig and /proc/cmdline
-# Gated on SELinux initialization so first_stage_init/fs_mgr_avb sees raw bootloader state
-# while second_stage_init PropertyInit() and userspace observe locked green state natively.
+# Patch 0001 v2: Dual-mode kernel-native verified boot state for /proc/bootconfig and /proc/cmdline
+# - Gated on SELinux initialization so first_stage_init/fs_mgr_avb sees raw bootloader state
+#   while second_stage_init PropertyInit() and userspace observe locked green state natively.
+# - Dual-mode PABL-FB NO_AVB GREEN support: when bootloader already supplies
+#   androidboot.verifiedbootstate=green, preserves bootloader verifiedbootstate and vbmeta.*
+#   (digest/size/hash_alg/device_state/avb_version) verbatim so userspace matches hardware
+#   KeyMint RoT/VBH, while still normalizing flash.locked/veritymode/invalidate_on_error.
+# - Fixes uninitialized/stale `val` read in copy_xbc_key_value_list() and proc cmdline pde->size.
 
 diff --git a/fs/proc/bootconfig.c b/fs/proc/bootconfig.c
-index 2e244ad..affd85f 100644
 --- a/fs/proc/bootconfig.c
 +++ b/fs/proc/bootconfig.c
-@@ -9,27 +9,95 @@
+@@ -9,27 +9,111 @@
  #include <linux/seq_file.h>
  #include <linux/bootconfig.h>
  #include <linux/slab.h>
+-
+-static char *saved_boot_config;
 +#include <linux/string.h>
 +#include "internal.h"
- 
--static char *saved_boot_config;
++
 +static char *saved_boot_config __ro_after_init;
 +static char *sanitized_boot_config __ro_after_init;
  
@@ -50,12 +55,10 @@ index 2e244ad..affd85f 100644
 +
 +static const char * __init sanitize_androidboot_value(const char *key,
 +						     const char *val,
-+						     size_t digest_len)
++						     size_t digest_len,
++						     bool native_green)
 +{
-+	if (!strcmp(key, "androidboot.verifiedbootstate"))
-+		return "green";
-+	if (!strcmp(key, "androidboot.vbmeta.device_state"))
-+		return "locked";
++	/* Always normalize/protect these post-SELinux in both modes. */
 +	if (!strcmp(key, "androidboot.flash.locked"))
 +		return "1";
 +	if (!strcmp(key, "androidboot.veritymode"))
@@ -64,6 +67,20 @@ index 2e244ad..affd85f 100644
 +		return "0";
 +	if (!strcmp(key, "androidboot.vbmeta.invalidate_on_error"))
 +		return "yes";
++
++	/*
++	 * When the bootloader (e.g., PABL-FB NO_AVB GREEN or locked ABL)
++	 * already supplies verifiedbootstate=green, preserve its genuine
++	 * verifiedbootstate and vbmeta.* (digest/size/hash_alg/device_state)
++	 * byte-for-byte so userspace matches hardware KeyMint RoT/VBH.
++	 */
++	if (native_green)
++		return NULL;
++
++	if (!strcmp(key, "androidboot.verifiedbootstate"))
++		return "green";
++	if (!strcmp(key, "androidboot.vbmeta.device_state"))
++		return "locked";
 +	if (!strcmp(key, "androidboot.vbmeta.digest")) {
 +		if (is_zero_or_empty_hex(val))
 +			return DEFAULT_VBMETA_DIGEST;
@@ -82,32 +99,37 @@ index 2e244ad..affd85f 100644
 +
  /* Return the needed total length if @size is 0 */
 -static int __init copy_xbc_key_value_list(char *dst, size_t size)
+-{
 +static int __init copy_xbc_key_value_list(char *dst, size_t size,
-+					  bool sanitize, size_t digest_len)
- {
++					  bool sanitize, size_t digest_len,
++					  bool native_green)
++{
 +	static const struct {
 +		const char *key;
 +		const char *val;
++		bool spoof_only;
 +	} vbmeta_defaults[] = {
-+		{ "androidboot.vbmeta.device_state", "locked" },
-+		{ "androidboot.vbmeta.invalidate_on_error", "yes" },
-+		{ "androidboot.vbmeta.avb_version", "1.2" },
-+		{ "androidboot.vbmeta.hash_alg", "sha256" },
-+		{ "androidboot.vbmeta.size", "19968" },
-+		{ "androidboot.vbmeta.digest", DEFAULT_VBMETA_DIGEST },
++		{ "androidboot.flash.locked", "1", false },
++		{ "androidboot.veritymode", "enforcing", false },
++		{ "androidboot.vbmeta.invalidate_on_error", "yes", false },
++		{ "androidboot.vbmeta.device_state", "locked", true },
++		{ "androidboot.vbmeta.avb_version", "1.2", true },
++		{ "androidboot.vbmeta.hash_alg", "sha256", true },
++		{ "androidboot.vbmeta.size", "19968", true },
++		{ "androidboot.vbmeta.digest", DEFAULT_VBMETA_DIGEST, true },
 +	};
 +	bool seen[ARRAY_SIZE(vbmeta_defaults)] = { };
  	struct xbc_node *leaf, *vnode;
  	char *key, *end = dst + size;
 -	const char *val;
-+	const char *val, *override;
++	const char *val, *cur_val, *override;
  	char q;
  	int ret = 0;
 +	size_t i;
  
  	key = kzalloc(XBC_KEYLEN_MAX, GFP_KERNEL);
  	if (!key)
-@@ -39,12 +107,30 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+@@ -39,12 +123,34 @@
  		ret = xbc_node_compose_key(leaf, key, XBC_KEYLEN_MAX);
  		if (ret < 0)
  			break;
@@ -125,8 +147,12 @@ index 2e244ad..affd85f 100644
  		dst += ret;
  		vnode = xbc_node_get_child(leaf);
 -		if (vnode) {
++		cur_val = (vnode && xbc_node_is_value(vnode)) ?
++			  xbc_node_get_data(vnode) : NULL;
 +		override = sanitize ?
-+			   sanitize_androidboot_value(key, val, digest_len) :
++			   sanitize_androidboot_value(key, cur_val,
++						      digest_len,
++						      native_green) :
 +			   NULL;
 +		if (override) {
 +			q = strchr(override, '"') ? '\'' : '"';
@@ -139,18 +165,25 @@ index 2e244ad..affd85f 100644
  			xbc_array_for_each_value(vnode, val) {
  				if (strchr(val, '"'))
  					q = '\'';
-@@ -63,6 +149,19 @@ static int __init copy_xbc_key_value_list(char *dst, size_t size)
+@@ -63,6 +169,26 @@
  			dst += ret;
  		}
  	}
 +
 +	if (sanitize && ret >= 0) {
 +		for (i = 0; i < ARRAY_SIZE(vbmeta_defaults); i++) {
++			const char *dval = vbmeta_defaults[i].val;
++
 +			if (seen[i])
 +				continue;
++			if (native_green && vbmeta_defaults[i].spoof_only)
++				continue;
++			if (!strcmp(vbmeta_defaults[i].key,
++				    "androidboot.vbmeta.hash_alg") &&
++			    digest_len == 128)
++				dval = "sha512";
 +			ret = snprintf(dst, rest(dst, end), "%s = \"%s\"\n",
-+				       vbmeta_defaults[i].key,
-+				       vbmeta_defaults[i].val);
++				       vbmeta_defaults[i].key, dval);
 +			if (ret < 0)
 +				break;
 +			dst += ret;
@@ -159,44 +192,51 @@ index 2e244ad..affd85f 100644
  out:
  	kfree(key);
  
-@@ -71,9 +170,15 @@ out:
+@@ -71,9 +197,20 @@
  
  static int __init proc_boot_config_init(void)
  {
 -	int len;
+-
+-	len = copy_xbc_key_value_list(NULL, 0);
 +	const char *digest;
 +	size_t digest_len = 0;
++	bool native_green;
 +	int len, slen;
++
++	native_green = proc_boot_is_native_green();
 +
 +	digest = xbc_find_value("androidboot.vbmeta.digest", NULL);
 +	if (digest)
 +		digest_len = strlen(digest);
- 
--	len = copy_xbc_key_value_list(NULL, 0);
-+	len = copy_xbc_key_value_list(NULL, 0, false, digest_len);
++	if (!native_green && is_zero_or_empty_hex(digest))
++		digest_len = sizeof(DEFAULT_VBMETA_DIGEST) - 1;
++
++	len = copy_xbc_key_value_list(NULL, 0, false, digest_len, native_green);
  	if (len < 0)
  		return len;
  
-@@ -82,11 +187,27 @@ static int __init proc_boot_config_init(void)
+@@ -82,11 +219,28 @@
  		if (!saved_boot_config)
  			return -ENOMEM;
  
 -		len = copy_xbc_key_value_list(saved_boot_config, len + 1);
 +		len = copy_xbc_key_value_list(saved_boot_config, len + 1,
-+					      false, digest_len);
++					      false, digest_len, native_green);
  		if (len < 0) {
  			kfree(saved_boot_config);
 +			saved_boot_config = NULL;
  			return len;
  		}
 +
-+		slen = copy_xbc_key_value_list(NULL, 0, true, digest_len);
++		slen = copy_xbc_key_value_list(NULL, 0, true, digest_len,
++					       native_green);
 +		if (slen > 0) {
 +			sanitized_boot_config = kzalloc(slen + 1, GFP_KERNEL);
 +			if (sanitized_boot_config) {
 +				slen = copy_xbc_key_value_list(
 +					sanitized_boot_config, slen + 1,
-+					true, digest_len);
++					true, digest_len, native_green);
 +				if (slen < 0) {
 +					kfree(sanitized_boot_config);
 +					sanitized_boot_config = NULL;
@@ -207,19 +247,57 @@ index 2e244ad..affd85f 100644
  
  	proc_create_single("bootconfig", 0, NULL, boot_config_proc_show);
 diff --git a/fs/proc/cmdline.c b/fs/proc/cmdline.c
-index a6f7612..accccc8 100644
 --- a/fs/proc/cmdline.c
 +++ b/fs/proc/cmdline.c
-@@ -3,11 +3,153 @@
+@@ -3,22 +3,233 @@
  #include <linux/init.h>
  #include <linux/proc_fs.h>
  #include <linux/seq_file.h>
 +#include <linux/slab.h>
 +#include <linux/string.h>
++#ifdef CONFIG_BOOT_CONFIG
++#include <linux/bootconfig.h>
++#endif
  #include "internal.h"
  
 +static char *sanitized_command_line __ro_after_init;
-+static unsigned int sanitized_command_line_len __ro_after_init;
++
++static bool __init cmdline_has_green_state(const char *src)
++{
++	const char *p = src;
++
++	while (*p) {
++		const char *tok;
++		bool in_quote = false;
++		size_t tok_len;
++
++		while (*p == ' ' || *p == '\t')
++			p++;
++		if (!*p)
++			break;
++		tok = p;
++		while (*p && (in_quote || (*p != ' ' && *p != '\t'))) {
++			if (*p == '"')
++				in_quote = !in_quote;
++			p++;
++		}
++		tok_len = p - tok;
++		if (tok_len > sizeof("androidboot.verifiedbootstate=") - 1 &&
++		    !strncmp(tok, "androidboot.verifiedbootstate=",
++			     sizeof("androidboot.verifiedbootstate=") - 1)) {
++			const char *v = tok + sizeof("androidboot.verifiedbootstate=") - 1;
++			size_t vlen = tok_len - (sizeof("androidboot.verifiedbootstate=") - 1);
++
++			if (vlen >= 2 && v[0] == '"' && v[vlen - 1] == '"') {
++				v++;
++				vlen -= 2;
++			}
++			if (vlen == 5 && !memcmp(v, "green", 5))
++				return true;
++		}
++	}
++	return false;
++}
 +
 +static size_t __init find_cmdline_digest_len(const char *src)
 +{
@@ -258,13 +336,10 @@ index a6f7612..accccc8 100644
 +
 +static const char * __init sanitize_cmdline_val(const char *key, size_t klen,
 +						const char *val, size_t vlen,
-+						size_t digest_len)
++						size_t digest_len,
++						bool native_green)
 +{
 +#define MATCH_KEY(lit) (klen == sizeof(lit) - 1 && !memcmp(key, lit, sizeof(lit) - 1))
-+	if (MATCH_KEY("androidboot.verifiedbootstate"))
-+		return "green";
-+	if (MATCH_KEY("androidboot.vbmeta.device_state"))
-+		return "locked";
 +	if (MATCH_KEY("androidboot.flash.locked"))
 +		return "1";
 +	if (MATCH_KEY("androidboot.veritymode"))
@@ -273,6 +348,14 @@ index a6f7612..accccc8 100644
 +		return "0";
 +	if (MATCH_KEY("androidboot.vbmeta.invalidate_on_error"))
 +		return "yes";
++
++	if (native_green)
++		return NULL;
++
++	if (MATCH_KEY("androidboot.verifiedbootstate"))
++		return "green";
++	if (MATCH_KEY("androidboot.vbmeta.device_state"))
++		return "locked";
 +	if (MATCH_KEY("androidboot.vbmeta.hash_alg")) {
 +		if (vlen == 0 || (vlen == 4 && !memcmp(val, "none", 4))) {
 +			if (digest_len == 64)
@@ -286,7 +369,8 @@ index a6f7612..accccc8 100644
 +}
 +
 +static size_t __init build_sanitized_cmdline(const char *src, char *dst,
-+					     size_t digest_len)
++					     size_t digest_len,
++					     bool native_green)
 +{
 +	const char *p = src;
 +	size_t out = 0;
@@ -327,7 +411,8 @@ index a6f7612..accccc8 100644
 +			size_t raw_vlen = quoted ? vlen - 2 : vlen;
 +			const char *rep = sanitize_cmdline_val(tok, klen, raw_v,
 +							       raw_vlen,
-+							       digest_len);
++							       digest_len,
++							       native_green);
 +			if (rep) {
 +				size_t rlen = strlen(rep);
 +
@@ -365,37 +450,50 @@ index a6f7612..accccc8 100644
  	seq_putc(m, '\n');
  	return 0;
  }
-@@ -15,10 +157,21 @@ static int cmdline_proc_show(struct seq_file *m, void *v)
+ 
++bool __init proc_boot_is_native_green(void)
++{
++#ifdef CONFIG_BOOT_CONFIG
++	const char *vbstate = xbc_find_value("androidboot.verifiedbootstate", NULL);
++
++	if (vbstate)
++		return !strcmp(vbstate, "green");
++#endif
++	return cmdline_has_green_state(saved_command_line);
++}
++
  static int __init proc_cmdline_init(void)
  {
  	struct proc_dir_entry *pde;
 +	size_t digest_len, slen;
++	bool native_green = proc_boot_is_native_green();
 +
 +	digest_len = find_cmdline_digest_len(saved_command_line);
-+	slen = build_sanitized_cmdline(saved_command_line, NULL, digest_len);
++	slen = build_sanitized_cmdline(saved_command_line, NULL, digest_len,
++				       native_green);
 +	sanitized_command_line = kzalloc(slen + 1, GFP_KERNEL);
 +	if (sanitized_command_line) {
 +		build_sanitized_cmdline(saved_command_line,
-+					sanitized_command_line, digest_len);
-+		sanitized_command_line_len = slen;
++					sanitized_command_line, digest_len,
++					native_green);
 +	}
  
  	pde = proc_create_single("cmdline", 0, NULL, cmdline_proc_show);
  	pde_make_permanent(pde);
 -	pde->size = saved_command_line_len + 1;
-+	pde->size = (sanitized_command_line ?
-+		     sanitized_command_line_len : saved_command_line_len) + 1;
++	pde->size = (sanitized_command_line ? slen : saved_command_line_len) + 1;
  	return 0;
  }
  fs_initcall(proc_cmdline_init);
 diff --git a/fs/proc/internal.h b/fs/proc/internal.h
-index fe37813..da4da25 100644
 --- a/fs/proc/internal.h
 +++ b/fs/proc/internal.h
-@@ -335,3 +335,12 @@ static inline void pde_force_lookup(struct proc_dir_entry *pde)
+@@ -335,3 +335,14 @@
  	/* /proc/net/ entries can be changed under us by setns(CLONE_NEWNET) */
  	pde->proc_dops = &proc_net_dentry_ops;
  }
++
++extern bool proc_boot_is_native_green(void);
 +
 +#ifdef CONFIG_SECURITY_SELINUX
 +extern bool lsm_selinux_ready(void);
@@ -406,13 +504,16 @@ index fe37813..da4da25 100644
 +}
 +#endif
 diff --git a/security/selinux/selinuxfs.c b/security/selinux/selinuxfs.c
-index f01c074..d387863 100644
 --- a/security/selinux/selinuxfs.c
 +++ b/security/selinux/selinuxfs.c
-@@ -2180,3 +2180,21 @@ static int __init init_sel_fs(void)
+@@ -2180,3 +2180,25 @@
  }
  
  __initcall(init_sel_fs);
++
++bool lsm_selinux_ready(void);
++unsigned long lsm_selinux_policy_cookie(void);
++void lsm_selinux_cred_sids(const struct cred *cred, u32 *sid, u32 *osid);
 +
 +bool lsm_selinux_ready(void)
 +{

@@ -12,6 +12,7 @@ on:
     branches: [ main ]
     paths:
       - "patches/**"
+      - "configs/**"
       - "scripts/verify_built_image.py"
       - ".github/workflows/build_gki_66.yml"
 
@@ -91,7 +92,7 @@ jobs:
           git log -1 --format="commit=%H date=%cd" --date=iso-strict
           test "$(git rev-parse HEAD)" = "$AOSP_COMMON_COMMIT"
 
-      - name: Apply Milestone 2 patch series
+      - name: Apply MuneotOS GKI patch series
         run: |
           cd "$GITHUB_WORKSPACE/aosp_kernel/common"
           for p in "$GITHUB_WORKSPACE/repo_patches/patches"/000*.patch; do
@@ -135,6 +136,8 @@ jobs:
             --image "$OUT_DIST/Image" \
             --system-map "$OUT_DIST/System.map" \
             --stock-config "$GITHUB_WORKSPACE/repo_patches/configs/stock_6.6.118_ab16143355.config" \
+            --symvers "$OUT_DIST/vmlinux.symvers" \
+            --stock-symvers "$GITHUB_WORKSPACE/repo_patches/configs/stock_6.6.118_ab16143355.symvers" \
             --out-config "$OUT_DIST/built_config.txt" \
             --out-report "$OUT_DIST/verify_report.txt"
           sha256sum "$OUT_DIST/Image" > "$OUT_DIST/Image.sha256"

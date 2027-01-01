@@ -1,0 +1,1211 @@
+# Patch 0006: Built-in ColorOS 17 Native HANS Tombstone Driver (oplus_hans)
+# - Ported from OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750 (6.6)
+# - Hardened for pure GKI 6.6.118:
+#   * Zero struct ABI changes (0 KMI CRC diff across all 9,116 exported symbols)
+#   * Zero new Kconfig options (0-diff /proc/config.gz parity)
+#   * Strict UID check (root/system UID 1000 only) + nla_ok() bounds checks + memset()
+#   * Fixed upstream RCU UAF in binder_alloc_handler() + NULL guard on binder_procs_lock
+#   * Removed android_oem_data1 fg_todo dereference & sched.h dependency
+#   * Per-netns safe register_pernet_subsys() + skb_header_pointer() non-linear skb safety
+
+diff --git a/drivers/android/Makefile b/drivers/android/Makefile
+--- a/drivers/android/Makefile
++++ b/drivers/android/Makefile
+@@ -7,3 +7,4 @@
+ obj-$(CONFIG_ANDROID_DEBUG_SYMBOLS)	+= android_debug_symbols.o
+ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
+ obj-$(CONFIG_ANDROID_DEBUG_KINFO)	+= debug_kinfo.o
++obj-$(CONFIG_ANDROID_BINDER_IPC)	+= oplus_hans/
+diff --git a/drivers/android/oplus_hans/Makefile b/drivers/android/oplus_hans/Makefile
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/oplus_hans/Makefile
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++obj-y += hans.o hans_help.o hans_netfilter.o
+diff --git a/drivers/android/oplus_hans/hans.h b/drivers/android/oplus_hans/hans.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/oplus_hans/hans.h
+@@ -0,0 +1,137 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * ColorOS HANS (Freezer/Tombstone) Generic Netlink & Binder/Signal/Netfilter driver
++ * Ported from OnePlusOSS SM8750 6.6 for GKI 6.6.118 (0 KMI ABI / 0 IKCONFIG diff).
++ */
++#ifndef _HANS_H
++#define _HANS_H
++
++#include <linux/freezer.h>
++#include <linux/cgroup.h>
++#include <linux/sched.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/cputime.h>
++#include <linux/version.h>
++#include <uapi/linux/android/binder.h>
++#include <trace/hooks/binder.h>
++#include <trace/hooks/signal.h>
++#include "../binder_internal.h"
++#include "../binder_alloc.h"
++
++#define HANS_NOERROR             (0)
++#define HANS_ERROR               (-1)
++#define MIN_USERAPP_UID          (10000)
++#define MAX_SYSTEM_UID           (2000)
++#define HANS_SYSTEM_UID          (1000)
++#define INTERFACETOKEN_BUFF_SIZE (140)
++#define PARCEL_OFFSET            (16)
++#define CPUCTL_VERSION           (2)
++#define HANS_USE_CGRPV2          (-99)
++#define CHECK_KERN_SUPPORT_CGRPV2 (-8000)
++#define FROZEN_BINDER_UID        (0)
++#define FROZEN_BINDER_ALL        (2)
++#define INCOMING_TRANSACTION_IGNORE_TIME (1800000)
++
++#define HANS_FAMILY_VERSION      1
++#define HANS_FAMILY              "oplus_hans"
++#define GENL_ID_GENERATE         0
++
++enum {
++	HANS_ATTR_MSG_UNDEFINE = 0,
++	HANS_ATTR_MSG_GENL,
++	__HANS_ATTR_MSG_MAX
++};
++#define HANS_ATTR_MSG_MAX (__HANS_ATTR_MSG_MAX - 1)
++
++enum {
++	HANS_CMD_UNDEFINE = 0,
++	HANS_CMD_GENL,
++	__HANS_CMD_MAX,
++};
++#define HANS_CMD_MAX (__HANS_CMD_MAX - 1)
++
++struct hans_message {
++	int type;
++	int port;
++
++	int caller_uid;
++	int caller_pid;
++	int target_pid;
++	int target_uid;
++
++	int pkg_cmd;
++
++	int code;
++	char rpc_name[INTERFACETOKEN_BUFF_SIZE];
++
++	int persistent;
++};
++
++enum message_type {
++	ASYNC_BINDER,
++	SYNC_BINDER,
++	FROZEN_TRANS,
++	SIGNAL,
++	PKG,
++
++	SYNC_BINDER_CPUCTL,
++	SIGNAL_CPUCTL,
++	CPUCTL_TRANS,
++
++	LOOP_BACK,
++	TYPE_MAX
++};
++
++enum pkg_cmd {
++	ADD_ONE_UID,
++	DEL_ONE_UID,
++	DEL_ALL_UID,
++
++	PKG_CMD_MAX
++};
++
++static inline bool is_jobctl_frozen(struct task_struct *task)
++{
++	return ((task->jobctl & JOBCTL_TRAP_FREEZE) != 0);
++}
++
++static inline bool is_frozen_state_compatible(struct task_struct *task)
++{
++	return (READ_ONCE(task->__state) & TASK_FROZEN) != 0;
++}
++
++static inline bool is_frozen_tg(struct task_struct *task)
++{
++	if (cgroup_task_frozen(task) || is_jobctl_frozen(task))
++		return true;
++	if (!task->group_leader)
++		return true;
++	return is_frozen_state_compatible(task->group_leader) ||
++	       freezing(task->group_leader);
++}
++
++int hans_report(enum message_type type, int caller_pid, int caller_uid,
++		int target_pid, int target_uid, const char *rpc_name, int code);
++void hans_network_cmd_parse(uid_t uid, int persistent, enum pkg_cmd cmd);
++void hans_check_frozen_transcation(uid_t uid, enum message_type type,
++				   int check_type);
++int hans_netfilter_init(void);
++void hans_netfilter_deinit(void);
++void binder_preset_handler(void *data, struct hlist_head *hhead,
++			   struct mutex *lock, struct binder_proc *proc);
++void binder_trans_handler(void *data, struct binder_proc *target_proc,
++			  struct binder_proc *proc,
++			  struct binder_thread *thread,
++			  struct binder_transaction_data *tr);
++void binder_reply_handler(void *data, struct binder_proc *target_proc,
++			  struct binder_proc *proc,
++			  struct binder_thread *thread,
++			  struct binder_transaction_data *tr);
++void send_signal_handler(void *data, int sig, struct task_struct *killer,
++			 struct task_struct *dst);
++void binder_alloc_handler(void *data, size_t size, size_t *free_async_space,
++			  int is_async, bool *should_fail);
++int register_hans_vendor_hooks(void);
++void unregister_hans_vendor_hooks(void);
++
++#endif /* _HANS_H */
+diff --git a/drivers/android/oplus_hans/hans.c b/drivers/android/oplus_hans/hans.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/oplus_hans/hans.c
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ColorOS HANS Generic Netlink control plane (built-in GKI 6.6.118).
++ */
++#include <linux/kernel.h>
++#include <linux/init.h>
++#include <linux/uidgid.h>
++#include <linux/netlink.h>
++#include <linux/genetlink.h>
++#include <linux/skbuff.h>
++#include <net/sock.h>
++#include <net/genetlink.h>
++#include "hans.h"
++
++#define NETLINK_PORT_HANS (0x15356)
++
++static atomic_t hans_deamon_port = ATOMIC_INIT(-1);
++static int hans_handler(struct sk_buff *skb, struct genl_info *info);
++
++static const struct genl_ops hans_genl_ops[] = {
++	{
++		.cmd = HANS_CMD_GENL,
++		.flags = 0,
++		.doit = hans_handler,
++		.dumpit = NULL,
++	},
++};
++
++static struct genl_family hans_genl_family = {
++	.id = GENL_ID_GENERATE,
++	.hdrsize = 0,
++	.name = HANS_FAMILY,
++	.version = HANS_FAMILY_VERSION,
++	.maxattr = HANS_ATTR_MSG_MAX,
++	.ops = hans_genl_ops,
++	.n_ops = ARRAY_SIZE(hans_genl_ops),
++	.resv_start_op = HANS_CMD_GENL + 1,
++};
++
++static inline int genl_msg_prepare_usr_msg(unsigned char cmd, size_t size,
++					   pid_t pid, struct sk_buff **skbp)
++{
++	struct sk_buff *skb;
++
++	skb = genlmsg_new(size, GFP_ATOMIC);
++	if (!skb)
++		return -ENOMEM;
++
++	if (!genlmsg_put(skb, pid, 0, &hans_genl_family, 0, cmd)) {
++		nlmsg_free(skb);
++		return -EMSGSIZE;
++	}
++	*skbp = skb;
++	return 0;
++}
++
++static void hans_kern_support_cgrpv2(void)
++{
++	hans_report(PKG, -1, -1, -1, -1, "PKG", HANS_USE_CGRPV2);
++	pr_debug("oplus_hans: kernel supports cgroupv2\n");
++}
++
++int hans_report(enum message_type type, int caller_pid, int caller_uid,
++		int target_pid, int target_uid, const char *rpc_name, int code)
++{
++	int port, ret;
++	void *head;
++	size_t size;
++	struct hans_message data;
++	struct sk_buff *skb = NULL;
++
++	port = atomic_read(&hans_deamon_port);
++	if (port < 0)
++		return HANS_ERROR;
++
++	if ((unsigned int)type >= TYPE_MAX)
++		return HANS_ERROR;
++
++	size = nla_total_size(sizeof(struct hans_message));
++	ret = genl_msg_prepare_usr_msg(HANS_CMD_GENL, size, (pid_t)port, &skb);
++	if (ret)
++		return HANS_ERROR;
++
++	memset(&data, 0, sizeof(data));
++	data.type = type;
++	data.port = NETLINK_PORT_HANS;
++	data.caller_pid = caller_pid;
++	data.caller_uid = caller_uid;
++	data.target_pid = target_pid;
++	data.target_uid = target_uid;
++	data.pkg_cmd = -1;
++	data.code = code;
++	if (rpc_name)
++		strscpy(data.rpc_name, rpc_name, INTERFACETOKEN_BUFF_SIZE);
++
++	ret = nla_put(skb, HANS_ATTR_MSG_GENL, sizeof(data), &data);
++	if (ret) {
++		kfree_skb(skb);
++		return HANS_ERROR;
++	}
++
++	head = genlmsg_data(nlmsg_data(nlmsg_hdr(skb)));
++	genlmsg_end(skb, head);
++
++	ret = genlmsg_unicast(&init_net, skb, (u32)port);
++	if (ret < 0) {
++		pr_debug("oplus_hans: genlmsg_unicast failed err=%d\n", ret);
++		return HANS_ERROR;
++	}
++
++	return HANS_NOERROR;
++}
++
++static int hans_handler(struct sk_buff *skb, struct genl_info *info)
++{
++	const struct hans_message *data;
++	struct nlmsghdr *nlh;
++	struct genlmsghdr *genlhdr;
++	struct nlattr *nla;
++	int payload_len, len;
++	kuid_t kuid;
++
++	if (!skb)
++		return -EINVAL;
++
++	/* Only root (0) or system (/system_ext/bin/hans, UID 1000) may control HANS. */
++	kuid = NETLINK_CREDS(skb)->uid;
++	if (!uid_eq(kuid, GLOBAL_ROOT_UID) &&
++	    !uid_eq(kuid, KUIDT_INIT(HANS_SYSTEM_UID)))
++		return -EPERM;
++
++	if (skb->len < NLMSG_SPACE(GENL_HDRLEN + NLA_HDRLEN))
++		return -EINVAL;
++
++	nlh = nlmsg_hdr(skb);
++	if (nlmsg_len(nlh) < GENL_HDRLEN + NLA_HDRLEN)
++		return -EINVAL;
++
++	genlhdr = nlmsg_data(nlh);
++	payload_len = nlmsg_len(nlh) - GENL_HDRLEN;
++	nla = genlmsg_data(genlhdr);
++	if (!nla_ok(nla, payload_len) || nla_type(nla) != HANS_ATTR_MSG_GENL)
++		return -EINVAL;
++
++	len = nla_len(nla);
++	if (len != (int)(sizeof(struct hans_message) - sizeof(int)) &&
++	    len != (int)sizeof(struct hans_message))
++		return -EINVAL;
++
++	data = (const struct hans_message *)nla_data(nla);
++	if (data->port < 0 || (unsigned int)data->type >= TYPE_MAX)
++		return -EINVAL;
++
++	if (atomic_read(&hans_deamon_port) < 0 && data->type != LOOP_BACK)
++		return -EAGAIN;
++
++	switch (data->type) {
++	case LOOP_BACK:
++		if (data->port <= 0)
++			return -EINVAL;
++		atomic_set(&hans_deamon_port, data->port);
++		hans_report(LOOP_BACK, -1, -1, -1, -1, "loop back",
++			    CPUCTL_VERSION);
++		pr_debug("oplus_hans: LOOP_BACK port=%d\n", data->port);
++		hans_kern_support_cgrpv2();
++		break;
++
++	case PKG:
++		if (len < (int)sizeof(struct hans_message)) {
++			hans_network_cmd_parse(data->target_uid, 0,
++					       data->pkg_cmd);
++		} else {
++			hans_network_cmd_parse(data->target_uid,
++					       data->persistent,
++					       data->pkg_cmd);
++		}
++		break;
++
++	case FROZEN_TRANS:
++	case CPUCTL_TRANS:
++		if (data->target_uid == CHECK_KERN_SUPPORT_CGRPV2) {
++			hans_kern_support_cgrpv2();
++		} else {
++			int check_type = (len < (int)sizeof(struct hans_message)) ?
++					 0 : data->persistent;
++			hans_check_frozen_transcation(data->target_uid,
++						      data->type, check_type);
++		}
++		break;
++
++	default:
++		break;
++	}
++
++	return 0;
++}
++
++int register_hans_vendor_hooks(void)
++{
++	int rc;
++
++	rc = register_trace_android_vh_binder_preset(binder_preset_handler, NULL);
++	if (rc)
++		return rc;
++
++	rc = register_trace_android_vh_binder_trans(binder_trans_handler, NULL);
++	if (rc)
++		goto err_trans;
++
++	rc = register_trace_android_vh_binder_reply(binder_reply_handler, NULL);
++	if (rc)
++		goto err_reply;
++
++	rc = register_trace_android_vh_binder_alloc_new_buf_locked(
++		binder_alloc_handler, NULL);
++	if (rc)
++		goto err_alloc;
++
++	rc = register_trace_android_vh_do_send_sig_info(send_signal_handler, NULL);
++	if (rc)
++		goto err_sig;
++
++	return 0;
++
++err_sig:
++	unregister_trace_android_vh_binder_alloc_new_buf_locked(
++		binder_alloc_handler, NULL);
++err_alloc:
++	unregister_trace_android_vh_binder_reply(binder_reply_handler, NULL);
++err_reply:
++	unregister_trace_android_vh_binder_trans(binder_trans_handler, NULL);
++err_trans:
++	unregister_trace_android_vh_binder_preset(binder_preset_handler, NULL);
++	return rc;
++}
++
++void unregister_hans_vendor_hooks(void)
++{
++	unregister_trace_android_vh_binder_preset(binder_preset_handler, NULL);
++	unregister_trace_android_vh_binder_trans(binder_trans_handler, NULL);
++	unregister_trace_android_vh_binder_reply(binder_reply_handler, NULL);
++	unregister_trace_android_vh_binder_alloc_new_buf_locked(
++		binder_alloc_handler, NULL);
++	unregister_trace_android_vh_do_send_sig_info(send_signal_handler, NULL);
++}
++
++static int __init hans_core_init(void)
++{
++	int rc;
++
++	atomic_set(&hans_deamon_port, -1);
++
++	rc = genl_register_family(&hans_genl_family);
++	if (rc)
++		return rc;
++
++	rc = register_hans_vendor_hooks();
++	if (rc)
++		goto err_vh;
++
++	rc = hans_netfilter_init();
++	if (rc)
++		goto err_nf;
++
++	return 0;
++
++err_nf:
++	unregister_hans_vendor_hooks();
++err_vh:
++	genl_unregister_family(&hans_genl_family);
++	return rc;
++}
++late_initcall(hans_core_init);
+diff --git a/drivers/android/oplus_hans/hans_help.c b/drivers/android/oplus_hans/hans_help.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/oplus_hans/hans_help.c
+@@ -0,0 +1,438 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ColorOS HANS binder & signal wakeup hooks (GKI 6.6.118 KMI-safe).
++ */
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/list.h>
++#include <linux/uaccess.h>
++#include <linux/ktime.h>
++#include <linux/pid_namespace.h>
++#include <linux/rcupdate.h>
++#include "hans.h"
++
++static struct hlist_head *hans_binder_procs;
++static struct mutex *hans_binder_procs_lock;
++
++static inline void hans_binder_inner_lock(struct binder_proc *proc)
++	__acquires(&proc->inner_lock)
++{
++	spin_lock(&proc->inner_lock);
++}
++
++static inline void hans_binder_inner_unlock(struct binder_proc *proc)
++	__releases(&proc->inner_lock)
++{
++	spin_unlock(&proc->inner_lock);
++}
++
++static long hans_copy_from_user_nofault(void *dst, const void __user *src,
++					size_t size)
++{
++	long ret = -EFAULT;
++
++	if (access_ok(src, size)) {
++		pagefault_disable();
++		ret = __copy_from_user_inatomic(dst, src, size);
++		pagefault_enable();
++	}
++	return ret ? -EFAULT : 0;
++}
++
++void binder_preset_handler(void *data, struct hlist_head *hhead,
++			   struct mutex *lock, struct binder_proc *proc)
++{
++	if (!READ_ONCE(hans_binder_procs))
++		WRITE_ONCE(hans_binder_procs, hhead);
++	if (!READ_ONCE(hans_binder_procs_lock))
++		WRITE_ONCE(hans_binder_procs_lock, lock);
++}
++
++void binder_trans_handler(void *data, struct binder_proc *target_proc,
++			  struct binder_proc *proc,
++			  struct binder_thread *thread,
++			  struct binder_transaction_data *tr)
++{
++	char buf_data[INTERFACETOKEN_BUFF_SIZE];
++	char buf[INTERFACETOKEN_BUFF_SIZE] = { 0 };
++	size_t buf_data_size;
++	int i = 0, j = 0;
++
++	if (!target_proc || !proc || !target_proc->tsk || !proc->tsk)
++		return;
++
++	if (!(tr->flags & TF_ONE_WAY) &&
++	    task_uid(target_proc->tsk).val >= MIN_USERAPP_UID &&
++	    proc->pid != target_proc->pid &&
++	    is_frozen_tg(target_proc->tsk)) {
++		hans_report(SYNC_BINDER,
++			    task_tgid_nr(proc->tsk),
++			    task_uid(proc->tsk).val,
++			    task_tgid_nr(target_proc->tsk),
++			    task_uid(target_proc->tsk).val,
++			    "SYNC_BINDER", -1);
++	}
++
++	if ((tr->flags & TF_ONE_WAY) &&
++	    task_uid(target_proc->tsk).val >= MIN_USERAPP_UID &&
++	    proc->pid != target_proc->pid &&
++	    is_frozen_tg(target_proc->tsk)) {
++		buf_data_size = min_t(size_t, tr->data_size,
++				      INTERFACETOKEN_BUFF_SIZE);
++		if (!hans_copy_from_user_nofault(
++			    buf_data,
++			    (const void __user *)(uintptr_t)tr->data.ptr.buffer,
++			    buf_data_size)) {
++			if (buf_data_size > PARCEL_OFFSET) {
++				const char *p = buf_data + PARCEL_OFFSET;
++
++				j = PARCEL_OFFSET + 1;
++				while (i < INTERFACETOKEN_BUFF_SIZE - 1 &&
++				       j < (int)buf_data_size && *p != '\0') {
++					buf[i++] = *p;
++					j += 2;
++					p += 2;
++				}
++				buf[i] = '\0';
++			}
++			hans_report(ASYNC_BINDER,
++				    task_tgid_nr(proc->tsk),
++				    task_uid(proc->tsk).val,
++				    task_tgid_nr(target_proc->tsk),
++				    task_uid(target_proc->tsk).val,
++				    buf, tr->code);
++		}
++	}
++}
++
++void binder_reply_handler(void *data, struct binder_proc *target_proc,
++			  struct binder_proc *proc,
++			  struct binder_thread *thread,
++			  struct binder_transaction_data *tr)
++{
++	if (target_proc && proc && target_proc->tsk && proc->tsk &&
++	    task_uid(target_proc->tsk).val <= MAX_SYSTEM_UID &&
++	    proc->pid != target_proc->pid &&
++	    is_frozen_tg(target_proc->tsk)) {
++		hans_report(SYNC_BINDER,
++			    task_tgid_nr(proc->tsk),
++			    task_uid(proc->tsk).val,
++			    task_tgid_nr(target_proc->tsk),
++			    task_uid(target_proc->tsk).val,
++			    "SYNC_BINDER_REPLY", -1);
++	}
++}
++
++void binder_alloc_handler(void *data, size_t size, size_t *free_async_space,
++			  int is_async, bool *should_fail)
++{
++	struct binder_alloc *alloc;
++	struct task_struct *p;
++	bool need_report = false;
++	int target_pid = -1, target_uid = -1;
++
++	if (!free_async_space || !is_async)
++		return;
++
++	alloc = container_of(free_async_space, struct binder_alloc,
++			     free_async_space);
++	if (alloc->free_async_space < 3 * (size + sizeof(struct binder_buffer)) ||
++	    alloc->free_async_space < 100 * 1024) {
++		rcu_read_lock();
++		p = find_task_by_pid_ns(alloc->pid, &init_pid_ns);
++		if (p && is_frozen_tg(p)) {
++			need_report = true;
++			target_pid = task_tgid_nr(p);
++			target_uid = task_uid(p).val;
++		}
++		rcu_read_unlock();
++
++		if (need_report) {
++			hans_report(ASYNC_BINDER,
++				    task_tgid_nr(current),
++				    task_uid(current).val,
++				    target_pid, target_uid,
++				    "free_buffer_full", -1);
++		}
++	}
++}
++
++void send_signal_handler(void *data, int sig, struct task_struct *killer,
++			 struct task_struct *dst)
++{
++	if (!dst || !killer)
++		return;
++
++	if (is_frozen_tg(dst) &&
++	    (sig == SIGKILL || sig == SIGTERM || sig == SIGABRT ||
++	     sig == SIGQUIT)) {
++		hans_report(SIGNAL,
++			    task_tgid_nr(killer),
++			    task_uid(killer).val,
++			    task_tgid_nr(dst),
++			    task_uid(dst).val,
++			    "signal", sig);
++	}
++}
++
++static void get_uid_pid(int *from_pid, int *from_uid, int *to_pid,
++			struct binder_transaction *tr)
++{
++	*from_pid = -1;
++	*from_uid = tr->sender_euid.val;
++	if (tr->from && tr->from->task)
++		*from_pid = task_tgid_nr(tr->from->task);
++	else if (tr->from && tr->from->proc && tr->from->proc->tsk)
++		*from_pid = task_tgid_nr(tr->from->proc->tsk);
++	else if (tr->from && tr->from->proc)
++		*from_pid = tr->from->proc->pid;
++	else if (tr->from)
++		*from_pid = tr->from->pid;
++
++	*to_pid = -1;
++	if (tr->to_thread && tr->to_thread->task)
++		*to_pid = task_tgid_nr(tr->to_thread->task);
++	else if (tr->to_thread && tr->to_thread->proc &&
++		 tr->to_thread->proc->tsk)
++		*to_pid = task_tgid_nr(tr->to_thread->proc->tsk);
++	else if (tr->to_proc && tr->to_proc->tsk)
++		*to_pid = task_tgid_nr(tr->to_proc->tsk);
++}
++
++static bool is_need_check_incoming_transaction(ktime_t current_time,
++					       ktime_t start_time)
++{
++	if (current_time < start_time)
++		return true;
++	return ktime_ms_delta(current_time, start_time) <
++	       INCOMING_TRANSACTION_IGNORE_TIME;
++}
++
++static void hans_check_uid_proc_status_detail(struct binder_proc *proc,
++					      enum message_type type,
++					      int to_uid)
++{
++	struct rb_node *n;
++	struct binder_thread *thread;
++	struct binder_transaction *btrans;
++	struct binder_work *w;
++	int from_uid = -1, from_pid = -1, to_pid = -1, need_reply = -1;
++	ktime_t current_time = ktime_get();
++
++	hans_binder_inner_lock(proc);
++	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
++		thread = rb_entry(n, struct binder_thread, rb_node);
++		if (!thread->task)
++			continue;
++
++		if (!list_empty(&thread->todo)) {
++			list_for_each_entry(w, &thread->todo, entry) {
++				if (w->type == BINDER_WORK_TRANSACTION) {
++					btrans = container_of(
++						w, struct binder_transaction,
++						work);
++					spin_lock(&btrans->lock);
++					get_uid_pid(&from_pid, &from_uid,
++						    &to_pid, btrans);
++					need_reply = !(btrans->flags & TF_ONE_WAY);
++					if (btrans->to_thread == thread &&
++					    need_reply) {
++						spin_unlock(&btrans->lock);
++						if (from_uid != to_uid) {
++							hans_binder_inner_unlock(proc);
++							hans_report(type, from_pid,
++								    from_uid, to_pid,
++								    to_uid,
++								    "FROZEN_TRANS_THREAD1",
++								    need_reply);
++							return;
++						}
++					} else if (need_reply) {
++						spin_unlock(&btrans->lock);
++						hans_binder_inner_unlock(proc);
++						hans_report(type, -1, -1, -1,
++							    to_uid,
++							    "FROZEN_TRANS_THREAD2",
++							    1);
++						return;
++					} else {
++						spin_unlock(&btrans->lock);
++					}
++				} else if (w->type != BINDER_WORK_TRANSACTION_COMPLETE &&
++					   w->type != BINDER_WORK_NODE) {
++					hans_binder_inner_unlock(proc);
++					hans_report(type, -1, -1, -1, to_uid,
++						    "FROZEN_TRANS_THREAD3", 1);
++					return;
++				}
++			}
++		}
++
++		btrans = thread->transaction_stack;
++		if (btrans) {
++			spin_lock(&btrans->lock);
++			if (btrans->to_thread == thread &&
++			    is_need_check_incoming_transaction(
++				    current_time, btrans->start_time)) {
++				need_reply = !(btrans->flags & TF_ONE_WAY);
++				get_uid_pid(&from_pid, &from_uid, &to_pid,
++					    btrans);
++				spin_unlock(&btrans->lock);
++				if (from_uid != to_uid) {
++					hans_binder_inner_unlock(proc);
++					hans_report(type, from_pid, from_uid,
++						    to_pid, to_uid,
++						    "FROZEN_TRANS_STACK",
++						    need_reply);
++					return;
++				}
++			} else {
++				spin_unlock(&btrans->lock);
++			}
++		}
++	}
++
++	if (proc->tsk && !list_empty(&proc->todo)) {
++		list_for_each_entry(w, &proc->todo, entry) {
++			if (w->type == BINDER_WORK_TRANSACTION) {
++				btrans = container_of(w,
++						      struct binder_transaction,
++						      work);
++				spin_lock(&btrans->lock);
++				get_uid_pid(&from_pid, &from_uid, &to_pid,
++					    btrans);
++				need_reply = !(btrans->flags & TF_ONE_WAY);
++				if (btrans->to_thread && need_reply) {
++					spin_unlock(&btrans->lock);
++					if (from_uid != to_uid) {
++						hans_binder_inner_unlock(proc);
++						hans_report(type, from_pid,
++							    from_uid, to_pid,
++							    to_uid,
++							    "FROZEN_TRANS_PROC1",
++							    need_reply);
++						return;
++					}
++				} else if (need_reply) {
++					spin_unlock(&btrans->lock);
++					hans_binder_inner_unlock(proc);
++					hans_report(type, -1, -1, -1, to_uid,
++						    "FROZEN_TRANS_PROC2", 1);
++					return;
++				} else {
++					spin_unlock(&btrans->lock);
++				}
++			} else if (w->type != BINDER_WORK_TRANSACTION_COMPLETE &&
++				   w->type != BINDER_WORK_NODE) {
++				hans_binder_inner_unlock(proc);
++				hans_report(type, -1, -1, -1, to_uid,
++					    "FROZEN_TRANS_PROC3", 1);
++				return;
++			}
++		}
++	}
++
++	hans_binder_inner_unlock(proc);
++}
++
++static void hans_check_uid_proc_status(struct binder_proc *proc,
++				       enum message_type type, int uid)
++{
++	struct rb_node *n;
++	struct binder_thread *thread;
++	struct binder_transaction *btrans;
++	struct binder_work *w;
++	bool found = false;
++	ktime_t current_time = ktime_get();
++
++	hans_binder_inner_lock(proc);
++	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
++		thread = rb_entry(n, struct binder_thread, rb_node);
++		if (!list_empty(&thread->todo)) {
++			list_for_each_entry(w, &thread->todo, entry) {
++				if (w->type == BINDER_WORK_TRANSACTION) {
++					btrans = container_of(
++						w, struct binder_transaction,
++						work);
++					if (!(btrans->flags & TF_ONE_WAY)) {
++						found = true;
++						break;
++					}
++				} else if (w->type != BINDER_WORK_TRANSACTION_COMPLETE &&
++					   w->type != BINDER_WORK_NODE) {
++					found = true;
++					break;
++				}
++			}
++			if (found) {
++				hans_binder_inner_unlock(proc);
++				hans_report(type, -1, -1, -1, uid,
++					    "FROZEN_TRANS_THREAD", 1);
++				return;
++			}
++		}
++
++		btrans = thread->transaction_stack;
++		if (btrans) {
++			spin_lock(&btrans->lock);
++			if (btrans->to_thread == thread &&
++			    is_need_check_incoming_transaction(
++				    current_time, btrans->start_time)) {
++				spin_unlock(&btrans->lock);
++				hans_binder_inner_unlock(proc);
++				hans_report(type, -1, -1, -1, uid,
++					    "FROZEN_TRANS_STACK", 1);
++				return;
++			}
++			spin_unlock(&btrans->lock);
++		}
++	}
++
++	if (!list_empty(&proc->todo)) {
++		list_for_each_entry(w, &proc->todo, entry) {
++			if (w->type == BINDER_WORK_TRANSACTION) {
++				btrans = container_of(w,
++						      struct binder_transaction,
++						      work);
++				if (!(btrans->flags & TF_ONE_WAY)) {
++					found = true;
++					break;
++				}
++			} else if (w->type != BINDER_WORK_TRANSACTION_COMPLETE &&
++				   w->type != BINDER_WORK_NODE) {
++				found = true;
++				break;
++			}
++		}
++		if (found) {
++			hans_binder_inner_unlock(proc);
++			hans_report(type, -1, -1, -1, uid,
++				    "FROZEN_TRANS_PROC", 1);
++			return;
++		}
++	}
++
++	hans_binder_inner_unlock(proc);
++}
++
++void hans_check_frozen_transcation(uid_t uid, enum message_type type,
++				   int check_type)
++{
++	struct hlist_head *procs = READ_ONCE(hans_binder_procs);
++	struct mutex *lock = READ_ONCE(hans_binder_procs_lock);
++	struct binder_proc *proc;
++
++	if (!procs || !lock)
++		return;
++
++	mutex_lock(lock);
++	hlist_for_each_entry(proc, procs, proc_node) {
++		if (proc && proc->tsk && task_uid(proc->tsk).val == uid) {
++			if (check_type == FROZEN_BINDER_ALL)
++				hans_check_uid_proc_status_detail(proc, type, uid);
++			else
++				hans_check_uid_proc_status(proc, type, uid);
++		}
++	}
++	mutex_unlock(lock);
++}
+diff --git a/drivers/android/oplus_hans/hans_netfilter.c b/drivers/android/oplus_hans/hans_netfilter.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/android/oplus_hans/hans_netfilter.c
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * ColorOS HANS Netfilter TCP wakeup hooks (per-netns safe, GKI 6.6.118).
++ */
++#include <linux/netfilter.h>
++#include <linux/netfilter_ipv4.h>
++#include <linux/netfilter_ipv6.h>
++#include <net/net_namespace.h>
++#include <net/sock.h>
++#include <net/ip.h>
++#include <net/ipv6.h>
++#include <net/tcp.h>
++#include <linux/jiffies.h>
++#include <linux/hashtable.h>
++#include <linux/types.h>
++#include <linux/slab.h>
++#include <linux/uidgid.h>
++#include <linux/user_namespace.h>
++#include "hans.h"
++
++#define HANS_UID_HASH_BITS   6
++#define HANS_P_UID_HASH_BITS 5
++
++static DEFINE_HASHTABLE(uid_map, HANS_UID_HASH_BITS);
++static DEFINE_HASHTABLE(p_uid_map, HANS_P_UID_HASH_BITS);
++static DEFINE_SPINLOCK(hans_map_lock);
++
++struct uid_info {
++	uid_t uid;
++	struct hlist_node hnode;
++};
++
++struct p_uid_info {
++	uid_t uid;
++	unsigned long last_arrival_time;
++	struct hlist_node hnode;
++};
++
++static int hans_add_uid_hash(uid_t target_uid, int persistent)
++{
++	unsigned long flags;
++	struct p_uid_info *p_info;
++	struct uid_info *info;
++
++	spin_lock_irqsave(&hans_map_lock, flags);
++	if (persistent == 1) {
++		hash_for_each_possible(p_uid_map, p_info, hnode, target_uid) {
++			if (p_info->uid == target_uid) {
++				spin_unlock_irqrestore(&hans_map_lock, flags);
++				return -1;
++			}
++		}
++		p_info = kmalloc(sizeof(*p_info), GFP_ATOMIC);
++		if (!p_info) {
++			spin_unlock_irqrestore(&hans_map_lock, flags);
++			return -1;
++		}
++		p_info->uid = target_uid;
++		p_info->last_arrival_time = 0UL;
++		hash_add(p_uid_map, &p_info->hnode, target_uid);
++		spin_unlock_irqrestore(&hans_map_lock, flags);
++		return 0;
++	} else if (persistent == 2) {
++		hash_for_each_possible(p_uid_map, p_info, hnode, target_uid) {
++			if (p_info->uid == target_uid) {
++				hash_del(&p_info->hnode);
++				kfree(p_info);
++				spin_unlock_irqrestore(&hans_map_lock, flags);
++				return 0;
++			}
++		}
++		spin_unlock_irqrestore(&hans_map_lock, flags);
++		return -1;
++	}
++
++	hash_for_each_possible(uid_map, info, hnode, target_uid) {
++		if (info->uid == target_uid) {
++			spin_unlock_irqrestore(&hans_map_lock, flags);
++			return -1;
++		}
++	}
++
++	hash_for_each_possible(p_uid_map, p_info, hnode, target_uid) {
++		if (p_info->uid == target_uid &&
++		    time_before(jiffies, p_info->last_arrival_time + HZ)) {
++			spin_unlock_irqrestore(&hans_map_lock, flags);
++			hans_report(PKG, -1, target_uid, -1, target_uid, "PKG", -1);
++			return -1;
++		}
++	}
++
++	info = kmalloc(sizeof(*info), GFP_ATOMIC);
++	if (!info) {
++		spin_unlock_irqrestore(&hans_map_lock, flags);
++		return -1;
++	}
++	info->uid = target_uid;
++	hash_add(uid_map, &info->hnode, target_uid);
++	spin_unlock_irqrestore(&hans_map_lock, flags);
++	return 0;
++}
++
++static void hans_save_persistent_uid_info_hash(uid_t target_uid,
++					       struct sk_buff *skb,
++					       unsigned int thoff)
++{
++	unsigned long flags;
++	struct p_uid_info *p_info;
++	struct tcphdr _tcph, *tcph;
++	int tcp_payload_len = 0;
++
++	tcph = skb_header_pointer(skb, thoff, sizeof(_tcph), &_tcph);
++	if (!tcph || tcph->doff < 5)
++		return;
++	if (thoff + (unsigned int)(tcph->doff * 4) > skb->len)
++		return;
++
++	if (ip_hdr(skb)->version == 4) {
++		struct iphdr *iph = ip_hdr(skb);
++
++		tcp_payload_len = ntohs(iph->tot_len) - ip_hdrlen(skb) -
++				  (tcph->doff * 4);
++#if IS_ENABLED(CONFIG_IPV6)
++	} else if (ip_hdr(skb)->version == 6) {
++		struct ipv6hdr *ipv6h = ipv6_hdr(skb);
++
++		if (ipv6h && thoff >= sizeof(*ipv6h))
++			tcp_payload_len = ntohs(ipv6h->payload_len) -
++					  (int)(thoff - sizeof(*ipv6h)) -
++					  (tcph->doff * 4);
++#endif
++	}
++
++	if (tcp_payload_len <= 0)
++		return;
++
++	spin_lock_irqsave(&hans_map_lock, flags);
++	hash_for_each_possible(p_uid_map, p_info, hnode, target_uid) {
++		if (p_info->uid == target_uid) {
++			p_info->last_arrival_time = jiffies;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&hans_map_lock, flags);
++}
++
++static bool hans_find_remove_monitored_uid_hash(uid_t target_uid)
++{
++	bool found = false;
++	unsigned long flags;
++	struct uid_info *info;
++
++	spin_lock_irqsave(&hans_map_lock, flags);
++	hash_for_each_possible(uid_map, info, hnode, target_uid) {
++		if (info->uid == target_uid) {
++			hash_del(&info->hnode);
++			kfree(info);
++			found = true;
++			break;
++		}
++	}
++	spin_unlock_irqrestore(&hans_map_lock, flags);
++	return found;
++}
++
++static void hans_remove_all_monitored_uid_hash(void)
++{
++	unsigned long flags;
++	int bkt;
++	struct hlist_node *tmp;
++	struct uid_info *info;
++	struct p_uid_info *p_info;
++
++	spin_lock_irqsave(&hans_map_lock, flags);
++	hash_for_each_safe(uid_map, bkt, tmp, info, hnode) {
++		hash_del(&info->hnode);
++		kfree(info);
++	}
++	hash_for_each_safe(p_uid_map, bkt, tmp, p_info, hnode) {
++		hash_del(&p_info->hnode);
++		kfree(p_info);
++	}
++	spin_unlock_irqrestore(&hans_map_lock, flags);
++}
++
++static void hans_reinsert_uid_hash(uid_t target_uid)
++{
++	unsigned long flags;
++	struct uid_info *info;
++
++	spin_lock_irqsave(&hans_map_lock, flags);
++	hash_for_each_possible(uid_map, info, hnode, target_uid) {
++		if (info->uid == target_uid) {
++			spin_unlock_irqrestore(&hans_map_lock, flags);
++			return;
++		}
++	}
++	info = kmalloc(sizeof(*info), GFP_ATOMIC);
++	if (info) {
++		info->uid = target_uid;
++		hash_add(uid_map, &info->hnode, target_uid);
++	}
++	spin_unlock_irqrestore(&hans_map_lock, flags);
++}
++
++static inline uid_t sock2uid(struct sock *sk)
++{
++	if (sk)
++		return from_kuid(&init_user_ns, READ_ONCE(sk->sk_uid));
++	return 0;
++}
++
++void hans_network_cmd_parse(uid_t uid, int persistent, enum pkg_cmd cmd)
++{
++	switch (cmd) {
++	case ADD_ONE_UID:
++		hans_add_uid_hash(uid, persistent);
++		break;
++	case DEL_ONE_UID:
++		hans_find_remove_monitored_uid_hash(uid);
++		break;
++	case DEL_ALL_UID:
++		hans_remove_all_monitored_uid_hash();
++		break;
++	default:
++		break;
++	}
++}
++
++static unsigned int hans_nf_ipv4v6_in(void *priv, struct sk_buff *skb,
++				      const struct nf_hook_state *state)
++{
++	struct sock *sk;
++	uid_t uid;
++	unsigned int thoff = 0;
++	unsigned short frag_off = 0;
++
++	if (!skb || !skb->len || !state || state->hook != NF_INET_LOCAL_IN ||
++	    !state->in)
++		return NF_ACCEPT;
++
++	if (ip_hdr(skb)->version == 4) {
++		if (ip_hdr(skb)->protocol != IPPROTO_TCP)
++			return NF_ACCEPT;
++		thoff = ip_hdrlen(skb);
++#if IS_ENABLED(CONFIG_IPV6)
++	} else if (ip_hdr(skb)->version == 6) {
++		if (ipv6_find_hdr(skb, &thoff, -1, &frag_off, NULL) != IPPROTO_TCP ||
++		    frag_off != 0)
++			return NF_ACCEPT;
++#endif
++	} else {
++		return NF_ACCEPT;
++	}
++
++	sk = skb_to_full_sk(skb);
++	if (!sk || !sk_fullsock(sk))
++		return NF_ACCEPT;
++
++	uid = sock2uid(sk);
++	if (uid < MIN_USERAPP_UID)
++		return NF_ACCEPT;
++
++	hans_save_persistent_uid_info_hash(uid, skb, thoff);
++
++	if (hans_find_remove_monitored_uid_hash(uid)) {
++		if (hans_report(PKG, -1, -1, -1, uid, "PKG", -1) != HANS_NOERROR)
++			hans_reinsert_uid_hash(uid);
++	}
++
++	return NF_ACCEPT;
++}
++
++static const struct nf_hook_ops hans_nf_ops[] = {
++	{
++		.hook     = hans_nf_ipv4v6_in,
++		.pf       = NFPROTO_IPV4,
++		.hooknum  = NF_INET_LOCAL_IN,
++		.priority = NF_IP_PRI_SELINUX_LAST + 1,
++	},
++#if IS_ENABLED(CONFIG_IPV6)
++	{
++		.hook     = hans_nf_ipv4v6_in,
++		.pf       = NFPROTO_IPV6,
++		.hooknum  = NF_INET_LOCAL_IN,
++		.priority = NF_IP6_PRI_SELINUX_LAST + 1,
++	},
++#endif
++};
++
++static int __net_init hans_net_init(struct net *net)
++{
++	if (net != &init_net)
++		return 0;
++	return nf_register_net_hooks(net, hans_nf_ops, ARRAY_SIZE(hans_nf_ops));
++}
++
++static void __net_exit hans_net_exit(struct net *net)
++{
++	if (net != &init_net)
++		return;
++	nf_unregister_net_hooks(net, hans_nf_ops, ARRAY_SIZE(hans_nf_ops));
++}
++
++static struct pernet_operations hans_pernet_ops = {
++	.init = hans_net_init,
++	.exit = hans_net_exit,
++};
++
++int hans_netfilter_init(void)
++{
++	return register_pernet_subsys(&hans_pernet_ops);
++}
++
++void hans_netfilter_deinit(void)
++{
++	unregister_pernet_subsys(&hans_pernet_ops);
++}
