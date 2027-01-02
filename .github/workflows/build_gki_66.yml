@@ -9,7 +9,7 @@ on:
         default: "false"
         type: string
   push:
-    branches: [ main ]
+    branches: [ main, stage3-fengchi ]
     paths:
       - "patches/**"
       - "configs/**"
@@ -141,6 +141,18 @@ jobs:
             --out-config "$OUT_DIST/built_config.txt" \
             --out-report "$OUT_DIST/verify_report.txt"
           sha256sum "$OUT_DIST/Image" > "$OUT_DIST/Image.sha256"
+
+      - name: Upload verification diagnostics on failure
+        if: ${{ failure() && inputs.dry_run_verify_only != 'true' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: warsaw-gki-6.6.118-ab16143355-failed-diagnostics
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            dist/built_config.txt
+            dist/verify_report.txt
+            dist/vmlinux.symvers
 
       - name: Upload built Image and verification artifacts
         if: ${{ success() && inputs.dry_run_verify_only != 'true' }}

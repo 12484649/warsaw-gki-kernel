@@ -2,10 +2,12 @@
 """
 Post-build verification gate for warsaw GKI 6.6.118 custom kernel Image & System.map.
 Verifies:
-  1. Exact stock /proc/version banner parity (6.6.118-android15-8-g0908354dac1b-ab16143355-4k).
-  2. Embedded IKCONFIG (/proc/config.gz) parity with stock config (zero BBG/baseband_guard/LTO leak).
-  3. Zero custom/Telegram/branding leaks in Image strings.
-  4. Presence of all Milestone 2 symbols in System.map (proving all 4 patches compiled in).
+  1. ARM64 Image header magic.
+  2. Exact stock /proc/version banner parity (6.6.118-android15-8-g0908354dac1b-ab16143355-4k).
+  3. Embedded IKCONFIG (/proc/config.gz) parity with stock config (0 effective diff).
+  4. Zero custom/Telegram/branding leaks in Image strings.
+  5. Presence of all patch-series symbols in System.map (0001..0008: BBG, F2FS, HANS, oplus_sync, osvelte).
+  6. Strict 9,116 / 9,116 KMI symvers parity (CRC, module, export type, namespace; 0 missing, 0 changed, 0 extra).
 """
 import argparse
 import difflib
@@ -44,19 +46,38 @@ REQUIRED_SYSTEM_MAP_SYMBOLS = [
     "utf8_has_ignorable",
     "hans_core_init",
     "hans_report",
+    "oplus_sync_init",
+    "osvelte_init",
 ]
 
 
-def parse_symvers(path: Path) -> dict[str, tuple[str, str]]:
-    """Parse Module.symvers / vmlinux.symvers -> {symbol: (crc, export_type)}."""
-    syms: dict[str, tuple[str, str]] = {}
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
-        parts = line.split("\t")
+EXPECTED_KMI_SYMBOL_COUNT = 9116
+
+
+def parse_symvers(path: Path) -> tuple[dict[str, tuple[str, str, str, str]], list[str]]:
+    """Parse Module.symvers / vmlinux.symvers -> ({symbol: (crc, mod, export_type, ns)}, parse_errors)."""
+    syms: dict[str, tuple[str, str, str, str]] = {}
+    parse_errors: list[str] = []
+    for lineno, raw in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        line = raw.strip()
+        if not line:
+            continue
+        parts = raw.split("\t")
         if len(parts) < 4:
             parts = line.split()
-        if len(parts) >= 4:
-            syms[parts[1]] = (parts[0].lower(), parts[3])
-    return syms
+        if len(parts) not in (4, 5):
+            parse_errors.append(f"{path.name}:{lineno}: malformed row ({len(parts)} fields): {line!r}")
+            continue
+        crc = parts[0].strip().lower()
+        name = parts[1].strip()
+        mod = parts[2].strip()
+        export_type = parts[3].strip()
+        ns = parts[4].strip() if len(parts) == 5 else ""
+        if name in syms:
+            parse_errors.append(f"{path.name}:{lineno}: duplicate symbol {name!r}")
+            continue
+        syms[name] = (crc, mod, export_type, ns)
+    return syms, parse_errors
 
 
 def main() -> None:
@@ -64,8 +85,8 @@ def main() -> None:
     ap.add_argument("--image", required=True, type=Path)
     ap.add_argument("--system-map", required=True, type=Path)
     ap.add_argument("--stock-config", required=True, type=Path)
-    ap.add_argument("--symvers", type=Path, default=None)
-    ap.add_argument("--stock-symvers", type=Path, default=None)
+    ap.add_argument("--symvers", required=True, type=Path)
+    ap.add_argument("--stock-symvers", required=True, type=Path)
     ap.add_argument("--out-config", required=True, type=Path)
     ap.add_argument("--out-report", required=True, type=Path)
     args = ap.parse_args()
@@ -162,37 +183,48 @@ def main() -> None:
     if missing:
         errors.append(f"Missing expected symbols in System.map: {missing}")
 
-    # 6. Strict 9,116-symbol KMI CRC parity gate vs stock vmlinux.symvers
-    if args.symvers or args.stock_symvers:
-        if not (args.symvers and args.stock_symvers):
-            errors.append("Both --symvers and --stock-symvers must be provided together")
-        elif not args.symvers.is_file() or not args.stock_symvers.is_file():
+    # 6. Strict 9,116-symbol KMI metadata parity gate vs stock vmlinux.symvers
+    if not args.symvers.is_file() or not args.stock_symvers.is_file():
+        errors.append(
+            f"Symvers file missing: built={args.symvers.is_file()} stock={args.stock_symvers.is_file()}"
+        )
+    else:
+        stock_syms, stock_parse_errs = parse_symvers(args.stock_symvers)
+        built_syms, built_parse_errs = parse_symvers(args.symvers)
+        for pe in (stock_parse_errs + built_parse_errs)[:20]:
+            errors.append(f"Symvers parse error: {pe}")
+        if len(stock_syms) != EXPECTED_KMI_SYMBOL_COUNT:
             errors.append(
-                f"Symvers file missing: built={args.symvers.is_file()} stock={args.stock_symvers.is_file()}"
+                f"Stock symvers baseline cardinality mismatch: got={len(stock_syms)} expected={EXPECTED_KMI_SYMBOL_COUNT}"
             )
-        else:
-            stock_syms = parse_symvers(args.stock_symvers)
-            built_syms = parse_symvers(args.symvers)
-            missing_kmi = sorted(s for s in stock_syms if s not in built_syms)
-            changed_kmi = sorted(
-                (s, stock_syms[s][0], built_syms[s][0])
-                for s in stock_syms
-                if s in built_syms and stock_syms[s][0] != built_syms[s][0]
+        if len(built_syms) != EXPECTED_KMI_SYMBOL_COUNT:
+            errors.append(
+                f"Built symvers cardinality mismatch: got={len(built_syms)} expected={EXPECTED_KMI_SYMBOL_COUNT}"
             )
-            extra_kmi = sorted(s for s in built_syms if s not in stock_syms)
-            report.append(
-                f"KMI symvers parity: stock={len(stock_syms)} built={len(built_syms)} "
-                f"missing={len(missing_kmi)} changed_crc={len(changed_kmi)} extra={len(extra_kmi)}"
+        missing_kmi = sorted(s for s in stock_syms if s not in built_syms)
+        changed_kmi = sorted(
+            (s, stock_syms[s], built_syms[s])
+            for s in stock_syms
+            if s in built_syms and stock_syms[s] != built_syms[s]
+        )
+        extra_kmi = sorted(s for s in built_syms if s not in stock_syms)
+        report.append(
+            f"KMI symvers parity: stock={len(stock_syms)} built={len(built_syms)} "
+            f"missing={len(missing_kmi)} changed={len(changed_kmi)} extra={len(extra_kmi)}"
+        )
+        if missing_kmi:
+            errors.append(
+                f"KMI regression: {len(missing_kmi)} stock symbols missing (first 20): {missing_kmi[:20]}"
             )
-            if missing_kmi:
-                errors.append(
-                    f"KMI regression: {len(missing_kmi)} stock symbols missing (first 20): {missing_kmi[:20]}"
-                )
-            if changed_kmi:
-                sample = [f"{s}: stock={sc} built={bc}" for s, sc, bc in changed_kmi[:20]]
-                errors.append(
-                    f"KMI CRC regression: {len(changed_kmi)} symbols changed CRC (first 20): {sample}"
-                )
+        if changed_kmi:
+            sample = [f"{s}: stock={sc} built={bc}" for s, sc, bc in changed_kmi[:20]]
+            errors.append(
+                f"KMI metadata/CRC regression: {len(changed_kmi)} symbols changed (first 20): {sample}"
+            )
+        if extra_kmi:
+            errors.append(
+                f"KMI regression: {len(extra_kmi)} extra exported symbols (first 20): {extra_kmi[:20]}"
+            )
 
     if errors:
         report.append("STATUS: FAILED")
